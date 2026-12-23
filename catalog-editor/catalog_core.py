@@ -557,15 +557,45 @@ class Workspace:
         cat = self.find_category(category_id)
         if cat is None:
             raise ValueError("Категория не найдена.")
+        if len(self.catalog["categories"]) <= 1:
+            raise ValueError("Нельзя удалить последнюю категорию.")
         if cat["products"]:
             raise ValueError(
                 f"Нельзя удалить: в категории «{cat['title']}» "
                 f"товаров — {len(cat['products'])}. Сначала перенесите их."
             )
-        if len(self.catalog["categories"]) <= 1:
-            raise ValueError("Нельзя удалить последнюю категорию.")
         self.catalog["categories"].remove(cat)
         self.save_catalog()
+
+    def move_category_products(self, from_id: str, to_id: str) -> int:
+        """Перенести все товары из одной категории в другую. Возвращает число."""
+        if from_id == to_id:
+            raise ValueError("Категории совпадают.")
+        src = self.find_category(from_id)
+        dst = self.find_category(to_id)
+        if src is None or dst is None:
+            raise ValueError("Категория не найдена.")
+        moved = list(src["products"])
+        dst["products"].extend(moved)
+        src["products"] = []
+        self.save_catalog()
+        return len(moved)
+
+    def delete_category_with_products(self, category_id: str) -> int:
+        """Удалить категорию вместе с товарами и их файлами фото. Возвращает число."""
+        cat = self.find_category(category_id)
+        if cat is None:
+            raise ValueError("Категория не найдена.")
+        if len(self.catalog["categories"]) <= 1:
+            raise ValueError("Нельзя удалить последнюю категорию.")
+        n = len(cat["products"])
+        for prod in cat["products"]:
+            img = self.image_path(prod["slug"])
+            if img.exists():
+                img.unlink()
+        self.catalog["categories"].remove(cat)
+        self.save_catalog()
+        return n
 
     # -- экспорт ----------------------------------------------------------
 

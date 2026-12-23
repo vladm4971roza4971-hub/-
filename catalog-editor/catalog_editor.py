@@ -1287,11 +1287,12 @@ class CategoriesDialog(tk.Toplevel):
         cat = self.ws.find_category(self._edit_id)
         if not cat:
             return
+        if len(self.ws.catalog["categories"]) <= 1:
+            self.error.configure(text="Нельзя удалить последнюю категорию.")
+            return
         if cat["products"]:
-            self.error.configure(
-                text=f"Нельзя удалить: в категории «{cat['title']}» товаров — "
-                     f"{len(cat['products'])}. Сначала перенесите их."
-            )
+            # непустая — пусть пользователь выбирает: перенести или удалить вместе
+            CategoryDeleteDialog(self, cat)
             return
         if not messagebox.askyesno(
             "Удаление категории",
@@ -1304,16 +1305,135 @@ class CategoriesDialog(tk.Toplevel):
         except ValueError as exc:
             self.error.configure(text=str(exc))
             return
+        self._after_category_deleted(f"Категория удалена: {cat['title']}")
+
+    def _after_category_deleted(self, msg: str) -> None:
+        """Вызывается дочерним диалогом после удаления категории."""
         self._edit_id = None
         self._reload_pick()
         self._load()
         if self.on_save:
             self.on_save()
-        self._set_status(f"Категория удалена: {cat['title']}")
+        self._set_status(msg)
 
     def _set_status(self, text: str) -> None:
         if isinstance(self.master, EditorApp):
             self.master._set_status(text)
+
+
+# ===========================================================================
+# Диалог: что делать с товарами при удалении непустой категории
+# ===========================================================================
+
+class CategoryDeleteDialog(tk.Toplevel):
+    def __init__(self, parent_dialog: "CategoriesDialog", cat: dict):
+        super().__init__(parent_dialog)
+        self.parent = parent_dialog
+        self.ws = parent_dialog.ws
+        self.cat = cat
+        self.title("Удаление категории")
+        self.transient(parent_dialog)
+        self.resizable(False, False)
+
+        body = ttk.Frame(self, padding=16)
+        body.pack(fill="both", expand=True)
+
+        ttk.Label(
+            body,
+            justify="left",
+            text=(f"Категория «{cat['title']}» — товаров: "
+                  f"{len(cat['products'])}.\n"
+                  "Что сделать с товарами?"),
+        ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 12))
+
+        ttk.Label(body, text="Перенести в:").grid(row=1, column=0, sticky="w",
+                                                  pady=4)
+        others = [c for c in self.ws.catalog["categories"]
+                  if c["id"] != cat["id"]]
+        self._other_ids = [c["id"] for c in others]
+        self.f_target = ttk.Combobox(
+            body, state="readonly", width=30,
+            values=[c["title"] for c in others],
+        )
+        self.f_target.grid(row=1, column=1, sticky="ew", padx=(8, 8), pady=4)
+        if others:
+            self.f_target.current(0)
+        ttk.Button(body, text="Перенести и удалить",
+                   command=self._move_and_delete).grid(row=1, column=2, pady=4)
+
+        ttk.Button(body, text="Удалить вместе с товарами",
+                   command=self._delete_with_products).grid(
+            row=2, column=0, columnspan=2, sticky="w", pady=(12, 0))
+        ttk.Button(body, text="Отмена", command=self._close).grid(
+            row=2, column=2, sticky="e", pady=(12, 0))
+
+        self.error = ttk.Label(body, text="", foreground="#b00")
+        self.error.grid(row=3, column=0, columnspan=3, sticky="w",
+                        pady=(10, 0))
+
+        if not others:
+            self.error.configure(text="Нельзя удалить последнюю категорию.")
+            for child in body.winfo_children():
+                if isinstance(child, ttk.Button) and "Отмена" not in child.cget("text"):
+                    child.configure(state="disabled")
+            self.f_target.configure(state="disabled")
+
+        self.update_idletasks()
+        x = (parent_dialog.winfo_rootx()
+             + (parent_dialog.winfo_width() - self.winfo_width()) // 2)
+        y = (parent_dialog.winfo_rooty()
+             + (parent_dialog.winfo_height() - self.winfo_height()) // 2)
+        self.geometry(f"+{max(0, x)}+{max(0, y)}")
+        self.grab_set()
+
+    def _move_and_delete(self) -> None:
+        i = self.f_target.current()
+        if not (0 <= i < len(self._other_ids)):
+            self.error.configure(text="Выберите категорию-получатель.")
+            return
+        try:
+            moved = self.ws.move_category_products(
+                self.cat["id"], self._other_ids[i])
+            self.ws.delete_category(self.cat["id"])
+        except ValueError as exc:
+            self.error.configure(text=str(exc))
+            return
+        self.parent._after_category_deleted(
+            f"Категория «{self.cat['title']}» удалена, "
+            f"перенесено товаров: {moved}"
+        )
+        self._close()
+
+    def _delete_with_products(self) -> None:
+        n = len(self.cat["products"])
+        if not messagebox.askyesno(
+            "Удаление с товарами",
+            f"Удалить категорию «{self.cat['title']}» вместе "
+            f"с {n} товар(ами)?\n\n"
+            "Карточки товаров и файлы фото будут удалены безвозвратно.",
+            parent=self,
+        ):
+            return
+        try:
+            self.ws.delete_category_with_products(self.cat["id"])
+        except ValueError as exc:
+            self.error.configure(text=str(exc))
+            return
+        self.parent._after_category_deleted(
+            f"Категория «{self.cat['title']}» удалена вместе с товарами: {n}"
+        )
+        self._close()
+
+    def _close(self) -> None:
+        try:
+            self.grab_release()
+        except tk.TclError:
+            pass
+        self.destroy()
+        try:
+            self.parent.grab_set()
+        except tk.TclError:
+            pass
 
 
 # ===========================================================================
