@@ -90,6 +90,46 @@ def _reveal(path: Path) -> None:
         messagebox.showerror("Ошибка", f"Не удалось открыть папку:\n{exc}")
 
 
+def _attach_edit_menu(widget, is_text: bool = False):
+    """Контекстное меню по правой кнопке: вырезать/копировать/вставить/выделить."""
+    menu = tk.Menu(widget, tearoff=0)
+
+    def _act(action: str) -> None:
+        try:
+            widget.focus_set()
+            if action == "cut":
+                widget.event_generate("<<Cut>>")
+            elif action == "copy":
+                widget.event_generate("<<Copy>>")
+            elif action == "paste":
+                widget.event_generate("<<Paste>>")
+            elif action == "select_all":
+                if is_text:
+                    widget.tag_add("sel", "1.0", "end-1c")
+                else:
+                    widget.select_range(0, "end")
+            elif action == "undo" and is_text:
+                widget.edit_undo()
+        except tk.TclError:
+            pass
+
+    menu.add_command(label="Вырезать", command=lambda: _act("cut"))
+    menu.add_command(label="Копировать", command=lambda: _act("copy"))
+    menu.add_command(label="Вставить", command=lambda: _act("paste"))
+    menu.add_separator()
+    menu.add_command(label="Выделить всё", command=lambda: _act("select_all"))
+    if is_text:
+        menu.add_command(label="Отменить", command=lambda: _act("undo"))
+
+    def _popup(event):
+        widget.focus_set()
+        menu.tk_popup(event.x_root, event.y_root)
+
+    widget.bind("<Button-3>", _popup)
+    widget._ctx_menu = menu  # не дать меню «собраться» сборщиком мусора
+    return menu
+
+
 # ===========================================================================
 # Главное окно
 # ===========================================================================
@@ -288,6 +328,7 @@ class EditorApp(_Root):
 
         for widget in (self.f_name, self.f_desc, self.f_badge, self.f_slug):
             widget.bind("<KeyRelease>", self._mark_dirty)
+            _attach_edit_menu(widget, is_text=isinstance(widget, tk.Text))
 
         self._set_form_enabled(False)
 
@@ -834,6 +875,8 @@ class AddProductDialog(tk.Toplevel):
         # Enter подтверждает в текстовых полях (не в «Описание» — там перенос)
         self.f_name.bind("<Return>", lambda _e: self._ok())
         self.f_slug.bind("<Return>", lambda _e: self._ok())
+        for w in (self.f_name, self.f_badge, self.f_slug, self.f_desc):
+            _attach_edit_menu(w, is_text=isinstance(w, tk.Text))
         self.bind("<Escape>", lambda _e: self._cancel())
         self.protocol("WM_DELETE_WINDOW", self._cancel)
 
@@ -958,6 +1001,9 @@ class SettingsDialog(tk.Toplevel):
             foreground="#777",
         ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
 
+        _attach_edit_menu(self.f_width)
+        _attach_edit_menu(self.f_quality)
+
         btns = ttk.Frame(body)
         btns.grid(row=3, column=0, columnspan=2, sticky="e", pady=(14, 0))
         ttk.Button(btns, text="Отмена", command=self.destroy).pack(side="right")
@@ -1033,6 +1079,9 @@ class CategoriesDialog(tk.Toplevel):
         ttk.Button(btns, text="Закрыть", command=self.destroy).pack(side="right")
         ttk.Button(btns, text="Сохранить",
                    command=self._save).pack(side="right", padx=(0, 8))
+
+        for w in (self.f_title, self.f_short, self.f_desc):
+            _attach_edit_menu(w, is_text=isinstance(w, tk.Text))
 
         self._load()
 
