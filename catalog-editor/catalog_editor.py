@@ -1,0 +1,1092 @@
+# -*- coding: utf-8 -*-
+"""Графический редактор каталога «Канская колбаса» (автономный).
+
+Запуск:  python catalog_editor.py
+Сборка exe:  build.bat  (PyInstaller)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+from catalog_core import (
+    SLUG_RE,
+    Workspace,
+    translit_slug,
+)
+
+# --- Необязательная поддержка drag & drop ---------------------------------
+
+try:
+    from tkinterdnd2 import DND_FILES, TkinterDnD  # type: ignore
+    _HAS_DND = True
+except Exception:
+    _HAS_DND = False
+
+# --- Проверка Pillow (нужен и для превью, и для webp) ---------------------
+
+try:
+    import PIL.Image  # noqa: F401
+except ImportError:
+    _root = tk.Tk()
+    _root.withdraw()
+    messagebox.showerror(
+        "Не установлена Pillow",
+        "Для работы программы нужна библиотека Pillow.\n\n"
+        "Установите в командной строке:\n\n    pip install Pillow",
+    )
+    raise SystemExit(1)
+
+from PIL import Image, ImageTk  # noqa: E402
+
+if _HAS_DND:
+    class _Root(TkinterDnD.Tk):
+        pass
+else:
+    class _Root(tk.Tk):
+        pass
+
+APP_CONFIG = Path.home() / ".catalog_editor.json"
+DEFAULT_WORKSPACE = Path.home() / "Каталог колбасы"
+
+IMAGE_FILETYPES = [
+    ("Изображения", "*.jpg *.jpeg *.png *.webp *.bmp *.tif *.tiff"),
+    ("Все файлы", "*.*"),
+]
+
+
+def _load_app_cfg() -> dict:
+    try:
+        return json.loads(APP_CONFIG.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _save_app_cfg(cfg: dict) -> None:
+    try:
+        APP_CONFIG.write_text(
+            json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except Exception:
+        pass
+
+
+def _reveal(path: Path) -> None:
+    try:
+        if sys.platform == "win32":
+            os.startfile(str(path))
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(path)])
+        else:
+            subprocess.Popen(["xdg-open", str(path)])
+    except Exception as exc:
+        messagebox.showerror("Ошибка", f"Не удалось открыть папку:\n{exc}")
+
+
+# ===========================================================================
+# Главное окно
+# ===========================================================================
+
+class EditorApp(_Root):
+    def __init__(self) -> None:
+        super().__init__()
+        self.title("Редактор каталога «Канская колбаса»")
+        self.geometry("1180x740")
+        self.minsize(980, 620)
+
+        self.ws: Workspace | None = None
+        self.current_key: tuple[str, str] | None = None  # (category_id, slug)
+        self.dirty = False
+        self._loading = False
+        self._suppress_select_once = False
+        self._last_cat_id: str | None = None
+        self._thumb_ref = None  # ссылка на PhotoImage, чтобы не GC
+
+        self._build_menu()
+        self._build_ui()
+        self._init_workspace()
+        self.protocol("WM_DELETE_WINDOW", self._on_quit)
+
+    # -- интерфейс --------------------------------------------------------
+
+    def _build_menu(self) -> None:
+        menubar = tk.Menu(self)
+
+        file_menu = tk.Menu(menubar, tearoff=0)
+        file_menu.add_command(label="Открыть рабочую папку…",
+                              command=self._ask_workspace)
+        file_menu.add_command(label="Показать рабочую папку",
+                              command=self._reveal_workspace)
+        file_menu.add_separator()
+        file_menu.add_command(label="Экспорт в папку…", command=self._export)
+        file_menu.add_separator()
+        file_menu.add_command(label="Выход", command=self._on_quit)
+        menubar.add_cascade(label="Файл", menu=file_menu)
+
+        edit_menu = tk.Menu(menubar, tearoff=0)
+        edit_menu.add_command(label="Добавить фото…", command=self._add_photos)
+        edit_menu.add_command(label="Категории…", command=self._categories_dialog)
+        edit_menu.add_command(label="Настройки изображений…",
+                              command=self._settings_dialog)
+        menubar.add_cascade(label="Правка", menu=edit_menu)
+
+        help_menu = tk.Menu(menubar, tearoff=0)
+        help_menu.add_command(label="О программе", command=self._about)
+        menubar.add_cascade(label="Справка", menu=help_menu)
+
+        self.config(menu=menubar)
+
+    def _build_ui(self) -> None:
+        # Панель инструментов
+        toolbar = ttk.Frame(self, padding=(8, 6))
+        toolbar.pack(fill="x")
+        ttk.Button(toolbar, text="Добавить фото…",
+                   command=self._add_photos).pack(side="left")
+        ttk.Button(toolbar, text="Экспорт…",
+                   command=self._export).pack(side="left", padx=(6, 0))
+        ttk.Button(toolbar, text="Настройки…",
+                   command=self._settings_dialog).pack(side="left", padx=(6, 0))
+        self.ws_label = ttk.Label(toolbar, text="", foreground="#555")
+        self.ws_label.pack(side="right", padx=4)
+
+        # Основная область: дерево | форма
+        paned = ttk.Panedwindow(self, orient="horizontal")
+        paned.pack(fill="both", expand=True, padx=8, pady=(0, 4))
+
+        # --- слева: каталог ---
+        left = ttk.Frame(paned, padding=(0, 4, 8, 0))
+        paned.add(left, weight=1)
+
+        ttk.Label(left, text="Каталог").pack(anchor="w")
+        tree_frame = ttk.Frame(left)
+        tree_frame.pack(fill="both", expand=True, pady=(4, 6))
+
+        self.tree = ttk.Treeview(tree_frame, show="tree", selectmode="browse")
+        scroll = ttk.Scrollbar(tree_frame, orient="vertical",
+                               command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scroll.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
+
+        btns = ttk.Frame(left)
+        btns.pack(fill="x", pady=(0, 6))
+        ttk.Button(btns, text="Добавить фото…",
+                   command=self._add_photos).pack(side="left")
+        ttk.Button(btns, text="Удалить",
+                   command=self._delete_current).pack(side="left", padx=(6, 0))
+
+        # --- справа: форма товара ---
+        right = ttk.Frame(paned, padding=(8, 4, 0, 0))
+        paned.add(right, weight=3)
+
+        form = ttk.Frame(right)
+        form.pack(fill="both", expand=True)
+        form.columnconfigure(1, weight=1)
+        form.rowconfigure(1, weight=1)
+
+        # Фото-превью (левая колонка)
+        ttk.Label(form, text="Фото").grid(row=0, column=0, sticky="nw")
+        self.preview = ttk.Label(
+            form, text="нет фото", anchor="center", justify="center",
+            relief="sunken", width=32,
+        )
+        self.preview.grid(row=1, column=0, sticky="nsw", padx=(0, 12), pady=(4, 0))
+        ttk.Button(form, text="Заменить фото…",
+                   command=self._replace_photo).grid(row=2, column=0,
+                                                     sticky="w", pady=(6, 0),
+                                                     padx=(0, 12))
+
+        # Поля (правая колонка)
+        fields = ttk.Frame(form)
+        fields.grid(row=0, column=1, rowspan=3, sticky="nsew", pady=(0, 0))
+        fields.columnconfigure(1, weight=1)
+        fields.rowconfigure(3, weight=1)
+
+        ttk.Label(fields, text="Название:").grid(row=0, column=0, sticky="w",
+                                                 pady=2)
+        self.f_name = ttk.Entry(fields)
+        self.f_name.grid(row=0, column=1, sticky="ew", pady=2, padx=(8, 0))
+
+        ttk.Label(fields, text="Описание:").grid(row=1, column=0, sticky="nw",
+                                                 pady=2)
+        self.f_desc = tk.Text(fields, height=4, wrap="word", undo=True)
+        self.f_desc.grid(row=1, column=1, sticky="ew", pady=2, padx=(8, 0))
+
+        row2 = ttk.Frame(fields)
+        row2.grid(row=2, column=1, sticky="ew", pady=2, padx=(8, 0))
+        row2.columnconfigure(0, weight=1)
+        ttk.Label(fields, text="Бейдж:").grid(row=2, column=0, sticky="w",
+                                              pady=2)
+        self.f_badge = ttk.Entry(row2)
+        self.f_badge.grid(row=0, column=0, sticky="ew")
+        ttk.Label(row2, text="напр. «Хит», можно пусто",
+                  foreground="#777").grid(row=0, column=1, padx=(8, 0))
+
+        cat_row = ttk.Frame(fields)
+        cat_row.grid(row=3, column=1, sticky="new", pady=2, padx=(8, 0))
+        cat_row.columnconfigure(1, weight=1)
+        ttk.Label(fields, text="Категория:").grid(row=3, column=0, sticky="nw",
+                                                  pady=2)
+        self.f_cat = ttk.Combobox(cat_row, state="readonly")
+        self.f_cat.grid(row=0, column=0, sticky="ew")
+        self.f_cat.bind("<<ComboboxSelected>>", self._mark_dirty)
+
+        slug_row = ttk.Frame(fields)
+        slug_row.grid(row=4, column=1, sticky="ew", pady=2, padx=(8, 0))
+        slug_row.columnconfigure(1, weight=1)
+        ttk.Label(fields, text="Имя файла:").grid(row=4, column=0, sticky="w",
+                                                  pady=2)
+        self.f_slug = ttk.Entry(slug_row)
+        self.f_slug.grid(row=0, column=0, sticky="ew")
+        ttk.Label(slug_row, text=".webp").grid(row=0, column=1, sticky="w",
+                                               padx=(2, 0))
+        ttk.Button(slug_row, text="Из имени", width=8,
+                   command=self._slug_from_name).grid(row=0, column=2,
+                                                      padx=(8, 0))
+
+        hint = ttk.Label(
+            fields,
+            text="Путь на сайте: assets/img/products/<имя файла>.webp",
+            foreground="#777",
+        )
+        hint.grid(row=5, column=0, columnspan=2, sticky="w", pady=(6, 0))
+
+        action_row = ttk.Frame(fields)
+        action_row.grid(row=6, column=0, columnspan=2, sticky="ew",
+                        pady=(10, 0))
+        self.btn_save = ttk.Button(action_row, text="Сохранить",
+                                   command=self._save_form)
+        self.btn_save.pack(side="left")
+        self.btn_delete = ttk.Button(action_row, text="Удалить товар",
+                                     command=self._delete_current)
+        self.btn_delete.pack(side="left", padx=(6, 0))
+        self.dirty_label = ttk.Label(action_row, text="", foreground="#b00")
+        self.dirty_label.pack(side="left", padx=(12, 0))
+
+        # Статус-строка
+        self.status = ttk.Label(self, text="Готово", relief="sunken",
+                                anchor="w", padding=(6, 2))
+        self.status.pack(fill="x", side="bottom")
+
+        # Drag & drop фотографий: ловим на всём окне и на крупных виджетах,
+        # иначе дроп поверх дерева/формы может не дойти до корня.
+        if _HAS_DND:
+            for target in (self, paned, self.tree, self.preview, left, right):
+                try:
+                    target.drop_target_register(DND_FILES)
+                    target.dnd_bind("<<Drop>>", self._on_drop)
+                except Exception:
+                    pass
+
+        for widget in (self.f_name, self.f_desc, self.f_badge, self.f_slug):
+            widget.bind("<KeyRelease>", self._mark_dirty)
+
+        self._set_form_enabled(False)
+
+    # -- рабочая папка ----------------------------------------------------
+
+    def _init_workspace(self) -> None:
+        cfg = _load_app_cfg()
+        path = cfg.get("workspace")
+        if not path or not Path(path).exists():
+            path = str(DEFAULT_WORKSPACE)
+        try:
+            self._open_workspace(Path(path), initial=True)
+        except Exception as exc:
+            messagebox.showerror(
+                "Ошибка открытия",
+                f"Не удалось открыть рабочую папку:\n{path}\n\n{exc}",
+            )
+            raise SystemExit(1)
+
+    def _open_workspace(self, path: Path, initial: bool = False) -> bool:
+        if not initial and not self._confirm_discard_or_save():
+            return False
+        self.ws = Workspace(path)
+        self.ws.open()
+        cfg = _load_app_cfg()
+        cfg["workspace"] = str(self.ws.root)
+        _save_app_cfg(cfg)
+
+        self.current_key = None
+        self.dirty = False
+        self._last_cat_id = None
+        self.ws_label.configure(text=f"Рабочая папка: {self.ws.root}")
+        self._reload_tree()
+        self._clear_form()
+        self._set_status(f"Открыта рабочая папка: {self.ws.root}")
+        return True
+
+    def _ask_workspace(self) -> None:
+        if self.ws is None:
+            return
+        chosen = filedialog.askdirectory(
+            title="Выберите рабочую папку",
+            initialdir=str(self.ws.root),
+        )
+        if chosen:
+            self._open_workspace(Path(chosen))
+
+    def _reveal_workspace(self) -> None:
+        if self.ws:
+            _reveal(self.ws.root)
+
+    # -- дерево каталога --------------------------------------------------
+
+    def _reload_tree(self, select: str | None = None) -> None:
+        if self.ws is None:
+            return
+        self.tree.delete(*self.tree.get_children())
+        for cat in self.ws.catalog["categories"]:
+            cid = cat["id"]
+            iid = f"c:{cid}"
+            self.tree.insert(
+                "", "end", iid=iid, open=True,
+                text=f"{cat['title']}  ({len(cat['products'])})",
+            )
+            for prod in cat["products"]:
+                mark = " •" if prod.get("badge") else ""
+                self.tree.insert(
+                    iid, "end", iid=f"p:{cid}:{prod['slug']}",
+                    text=prod["name"] + mark,
+                )
+        if select and self.tree.exists(select):
+            self.tree.selection_set(select)
+            self.tree.see(select)
+
+    def _on_tree_select(self, _event=None) -> None:
+        if self._loading or self.ws is None:
+            return
+        if self._suppress_select_once:
+            self._suppress_select_once = False
+            return
+        sel = self.tree.selection()
+        if not sel:
+            return
+        iid = sel[0]
+        if iid.startswith("p:"):
+            _, cat_id, slug = iid.split(":", 2)
+            if self.current_key == (cat_id, slug) and not self.dirty:
+                return
+            if not self._confirm_discard_or_save():
+                self._restore_selection()
+                return
+            self._select_iid(iid)
+            self._load_product(cat_id, slug)
+        elif iid.startswith("c:"):
+            if not self._confirm_discard_or_save():
+                self._restore_selection()
+                return
+            self._select_iid(iid)
+            cat_id = iid[2:]
+            cat = self.ws.find_category(cat_id)
+            if cat:
+                self.current_key = None
+                self.dirty = False
+                self._clear_form()
+                self.preview.configure(
+                    image="", text=f"{cat['title']}\n\n{cat['description']}"
+                )
+                self._set_status(
+                    f"Категория: {cat['title']} — товаров: {len(cat['products'])}"
+                )
+
+    def _select_iid(self, iid: str) -> None:
+        """Поставить выделение, не порождая лишних <<TreeviewSelect>>."""
+        if self.tree.selection() == (iid,):
+            return
+        self._loading = True
+        try:
+            self.tree.selection_set(iid)
+            self.tree.see(iid)
+        finally:
+            self._loading = False
+        # событие может прийти и асинхронно — гасим следующее
+        self._suppress_select_once = True
+
+    def _restore_selection(self) -> None:
+        """Вернуть выделение на текущий товар после отмены переключения."""
+        if self.current_key:
+            back = f"p:{self.current_key[0]}:{self.current_key[1]}"
+            if self.tree.exists(back) and self.tree.selection() != (back,):
+                self._suppress_select_once = True
+                self.tree.selection_set(back)
+
+    # -- форма ------------------------------------------------------------
+
+    def _set_form_enabled(self, enabled: bool) -> None:
+        state = "normal" if enabled else "disabled"
+        for entry in (self.f_name, self.f_badge, self.f_slug):
+            entry.configure(state=state)
+        self.f_desc.configure(state=state)
+        self.f_cat.configure(state="readonly" if enabled else "disabled")
+        for btn in (self.btn_save, self.btn_delete):
+            btn.configure(state=state)
+
+    def _clear_form(self) -> None:
+        self._loading = True
+        try:
+            # поля могут быть заблокированы — временно разблокируем для очистки
+            for entry in (self.f_name, self.f_badge, self.f_slug):
+                entry.configure(state="normal")
+            self.f_desc.configure(state="normal")
+            self.f_cat.configure(state="readonly")
+
+            self.f_name.delete(0, "end")
+            self.f_desc.delete("1.0", "end")
+            self.f_badge.delete(0, "end")
+            self.f_slug.delete(0, "end")
+            self.f_cat.set("")
+            self.preview.configure(image="", text="нет фото")
+            self._thumb_ref = None
+            self.dirty_label.configure(text="")
+        finally:
+            self._loading = False
+            # форма активна, только если открыт какой-то товар
+            self._set_form_enabled(self.current_key is not None)
+
+    def _update_cat_combo(self, selected_id: str | None = None) -> None:
+        cats = self.ws.catalog["categories"] if self.ws else []
+        self._cat_ids = [c["id"] for c in cats]
+        self.f_cat.configure(values=[c["title"] for c in cats])
+        if selected_id in self._cat_ids:
+            self.f_cat.current(self._cat_ids.index(selected_id))
+
+    def _load_product(self, cat_id: str, slug: str) -> None:
+        if self.ws is None:
+            return
+        found = self.ws.find_product(cat_id, slug)
+        if found is None:
+            self._reload_tree()
+            return
+        _cat, prod = found
+        self._loading = True
+        try:
+            self._set_form_enabled(True)
+            self._update_cat_combo(cat_id)
+            self.f_name.delete(0, "end")
+            self.f_name.insert(0, prod["name"])
+            self.f_desc.delete("1.0", "end")
+            self.f_desc.insert("1.0", prod.get("description", ""))
+            self.f_badge.delete(0, "end")
+            if prod.get("badge"):
+                self.f_badge.insert(0, prod["badge"])
+            self.f_slug.delete(0, "end")
+            self.f_slug.insert(0, prod["slug"])
+            self.dirty_label.configure(text="")
+        finally:
+            self._loading = False
+        self.current_key = (cat_id, slug)
+        self.dirty = False
+        self._last_cat_id = cat_id
+        self._show_thumb(self.ws.image_path(slug))
+        self._set_status(f"Товар: {prod['name']}")
+
+    def _show_thumb(self, path: Path | None, note: str = "") -> None:
+        try:
+            if path and path.exists():
+                with Image.open(path) as im:
+                    im = im.convert("RGB")
+                    im.thumbnail((260, 200))
+                    self._thumb_ref = ImageTk.PhotoImage(im)
+                self.preview.configure(image=self._thumb_ref, text="")
+                return
+        except Exception:
+            pass
+        self._thumb_ref = None
+        self.preview.configure(image="", text=note or "фото не найдено\nв рабочей папке")
+
+    def _mark_dirty(self, _event=None) -> None:
+        if self._loading or self.current_key is None:
+            return
+        if not self.dirty:
+            self.dirty = True
+            self.dirty_label.configure(text="• не сохранено")
+
+    def _slug_from_name(self) -> None:
+        slug = translit_slug(self.f_name.get())
+        if slug:
+            self.f_slug.delete(0, "end")
+            self.f_slug.insert(0, slug)
+            self._mark_dirty()
+
+    def _save_form(self) -> bool:
+        if self.ws is None or self.current_key is None:
+            return True
+        name = self.f_name.get().strip()
+        description = self.f_desc.get("1.0", "end").strip()
+        badge = self.f_badge.get().strip()
+        slug = self.f_slug.get().strip().lower()
+        cat_index = self.f_cat.current()
+        if cat_index < 0 or cat_index >= len(getattr(self, "_cat_ids", [])):
+            messagebox.showerror("Ошибка", "Выберите категорию.")
+            return False
+        cat_id = self._cat_ids[cat_index]
+
+        try:
+            self.ws.update_product(
+                *self.current_key,
+                name=name, description=description,
+                badge=badge or None,
+                new_slug=slug, new_cat_id=cat_id,
+            )
+        except ValueError as exc:
+            messagebox.showerror("Ошибка сохранения", str(exc))
+            return False
+
+        self.dirty = False
+        self.dirty_label.configure(text="")
+        new_iid = f"p:{cat_id}:{slug}"
+        self._reload_tree(select=new_iid)
+        self.current_key = (cat_id, slug)
+        self._set_status(f"Сохранено: {name}")
+        return True
+
+    def _confirm_discard_or_save(self) -> bool:
+        """True — можно продолжать; False — отмена."""
+        if not self.dirty or self.current_key is None:
+            return True
+        answer = messagebox.askyesnocancel(
+            "Несохранённые изменения",
+            "Сохранить изменения текущего товара?",
+        )
+        if answer is None:
+            return False
+        if answer:
+            return self._save_form()
+        # «Нет» — отменить правки
+        if self.current_key:
+            self._load_product(*self.current_key)
+        self.dirty = False
+        return True
+
+    # -- добавление фото --------------------------------------------------
+
+    def _add_photos(self) -> None:
+        if self.ws is None:
+            return
+        if not self._confirm_discard_or_save():
+            return
+        paths = filedialog.askopenfilenames(
+            title="Выберите фото товара", filetypes=IMAGE_FILETYPES,
+        )
+        for raw in paths:
+            if not self._add_one_photo(Path(raw)):
+                break
+
+    def _add_one_photo(self, src: Path) -> bool:
+        """Окно ввода данных для одного фото. False — пользователь отменил."""
+        dialog = AddProductDialog(self, src, self._last_cat_id)
+        self.wait_window(dialog)
+        if not dialog.success:
+            return False
+        self._last_cat_id = dialog.category_id
+        self._reload_tree(select=f"p:{dialog.category_id}:{dialog.slug}")
+        return True
+
+    def _on_drop(self, event) -> None:
+        if self.ws is None:
+            return
+        try:
+            files = list(self.tk.splitlist(event.data))
+        except Exception:
+            files = [event.data]
+        images = [
+            f for f in files
+            if Path(f).suffix.lower()
+            in (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff")
+        ]
+        if not images:
+            self._set_status("Перетащите файлы-изображения (jpg, png, webp…)")
+            return
+        if not self._confirm_discard_or_save():
+            return
+        for raw in images:
+            if not self._add_one_photo(Path(raw)):
+                break
+
+    def _replace_photo(self) -> None:
+        if self.ws is None or self.current_key is None:
+            return
+        cat_id, slug = self.current_key
+        if not self._save_form():
+            return
+        paths = filedialog.askopenfilenames(
+            title="Выберите новое фото", filetypes=IMAGE_FILETYPES,
+        )
+        if not paths:
+            return
+        try:
+            self.ws.convert_image(paths[0], slug)
+        except Exception as exc:
+            messagebox.showerror("Ошибка", f"Не удалось обработать фото:\n{exc}")
+            return
+        self._show_thumb(self.ws.image_path(slug))
+        self._set_status(f"Фото заменено: {slug}.webp")
+
+    def _delete_current(self) -> None:
+        if self.ws is None or self.current_key is None:
+            return
+        cat_id, slug = self.current_key
+        found = self.ws.find_product(cat_id, slug)
+        if found is None:
+            return
+        _cat, prod = found
+        if not messagebox.askyesno(
+            "Удаление",
+            f"Удалить товар «{prod['name']}»?\n\n"
+            f"Файл {slug}.webp тоже будет удалён из рабочей папки.",
+        ):
+            return
+        try:
+            self.ws.delete_product(cat_id, slug)
+        except ValueError as exc:
+            messagebox.showerror("Ошибка", str(exc))
+            return
+        self.current_key = None
+        self.dirty = False
+        self._clear_form()
+        self._set_form_enabled(False)
+        self._reload_tree()
+        self._set_status(f"Удалено: {prod['name']}")
+
+    # -- экспорт ----------------------------------------------------------
+
+    def _export(self) -> None:
+        if self.ws is None:
+            return
+        if not self._confirm_discard_or_save():
+            return
+        dest = filedialog.askdirectory(
+            title="Куда выгрузить products.js и картинки?",
+            initialdir=str(self.ws.export_dir),
+        )
+        if not dest:
+            return
+        try:
+            report = self.ws.export(Path(dest))
+        except Exception as exc:
+            messagebox.showerror("Ошибка экспорта", str(exc))
+            return
+
+        lines = [
+            f"Готово: {report['js_path']}",
+            "",
+            f"Товаров в каталоге: {report['total']}",
+            f"Скопировано фото: {len(report['copied'])}",
+        ]
+        if report["missing"]:
+            lines += [
+                "",
+                "Нет файла в рабочей папке (путь в products.js записан, "
+                "файл не скопирован):",
+                *("  • " + s for s in report["missing"][:12]),
+            ]
+            if len(report["missing"]) > 12:
+                lines.append(f"  … и ещё {len(report['missing']) - 12}")
+        lines += [
+            "",
+            "Перенесите в сайт вручную:",
+            "  • products.js → папка сайта с JS;",
+            "  • assets/img/products → папка ассетов сайта.",
+        ]
+        messagebox.showinfo("Экспорт завершён", "\n".join(lines))
+        self._set_status(f"Экспорт: {report['js_path']}")
+
+    # -- диалоги ----------------------------------------------------------
+
+    def _settings_dialog(self) -> None:
+        if self.ws is None:
+            return
+        SettingsDialog(self, self.ws)
+
+    def _categories_dialog(self) -> None:
+        if self.ws is None:
+            return
+        CategoriesDialog(self, self.ws, on_save=self._reload_tree)
+
+    def _about(self) -> None:
+        dnd_note = (
+            "Drag & drop включён (tkinterdnd2)." if _HAS_DND
+            else "Drag & drop выключен — установите tkinterdnd2."
+        )
+        messagebox.showinfo(
+            "О программе",
+            "Редактор каталога «Канская колбаса»\n\n"
+            "Автономный редактор: фото → webp + products.js.\n"
+            "Данные хранятся в рабочей папке (catalog.json, products/),\n"
+            "экспорт — отдельной папкой, перенос на сайт вручную.\n\n"
+            f"{dnd_note}",
+        )
+
+    # -- утилиты ----------------------------------------------------------
+
+    def _set_status(self, text: str) -> None:
+        self.status.configure(text=text)
+
+    def _on_quit(self) -> None:
+        if not self._confirm_discard_or_save():
+            return
+        self.destroy()
+
+
+# ===========================================================================
+# Диалог добавления товара
+# ===========================================================================
+
+class AddProductDialog(tk.Toplevel):
+    def __init__(self, app: EditorApp, src: Path, default_cat_id: str | None):
+        super().__init__(app)
+        self.app = app
+        self.src = src
+        self.success = False
+        self.category_id: str | None = None
+        self.slug: str | None = None
+
+        self.title(f"Новый товар — {src.name}")
+        self.transient(app)
+        self.grab_set()
+        self.resizable(False, False)
+
+        body = ttk.Frame(self, padding=14)
+        body.pack(fill="both", expand=True)
+
+        # превью
+        ttk.Label(body, text="Фото").grid(row=0, column=0, sticky="nw")
+        self.preview = ttk.Label(body, text="", relief="sunken", width=30,
+                                 anchor="center")
+        self.preview.grid(row=1, column=0, rowspan=6, sticky="n",
+                          padx=(0, 14))
+        self._show_thumb(src)
+
+        fields = ttk.Frame(body)
+        fields.grid(row=0, column=1, sticky="nsew")
+        fields.columnconfigure(1, weight=1)
+
+        ttk.Label(fields, text="Название:").grid(row=0, column=0, sticky="w",
+                                                 pady=2)
+        self.f_name = ttk.Entry(fields, width=42)
+        self.f_name.grid(row=0, column=1, sticky="ew", pady=2, padx=(8, 0))
+        self.f_name.insert(0, src.stem)
+
+        ttk.Label(fields, text="Категория:").grid(row=1, column=0, sticky="w",
+                                                  pady=2)
+        self.f_cat = ttk.Combobox(fields, state="readonly", width=39)
+        self.f_cat.grid(row=1, column=1, sticky="ew", pady=2, padx=(8, 0))
+        cats = app.ws.catalog["categories"] if app.ws else []
+        self._cat_ids = [c["id"] for c in cats]
+        self.f_cat.configure(values=[c["title"] for c in cats])
+        want = default_cat_id if default_cat_id in self._cat_ids else (
+            self._cat_ids[0] if self._cat_ids else None
+        )
+        if want:
+            self.f_cat.current(self._cat_ids.index(want))
+
+        ttk.Label(fields, text="Описание:").grid(row=2, column=0, sticky="nw",
+                                                 pady=2)
+        self.f_desc = tk.Text(fields, height=4, width=42, wrap="word")
+        self.f_desc.grid(row=2, column=1, sticky="ew", pady=2, padx=(8, 0))
+
+        ttk.Label(fields, text="Бейдж:").grid(row=3, column=0, sticky="w",
+                                              pady=2)
+        badge_row = ttk.Frame(fields)
+        badge_row.grid(row=3, column=1, sticky="ew", pady=2, padx=(8, 0))
+        badge_row.columnconfigure(0, weight=1)
+        self.f_badge = ttk.Entry(badge_row)
+        self.f_badge.grid(row=0, column=0, sticky="ew")
+        ttk.Label(badge_row, text="напр. «Хит», можно пусто",
+                  foreground="#777").grid(row=0, column=1, padx=(8, 0))
+
+        ttk.Label(fields, text="Имя файла:").grid(row=4, column=0, sticky="w",
+                                                  pady=2)
+        slug_row = ttk.Frame(fields)
+        slug_row.grid(row=4, column=1, sticky="ew", pady=2, padx=(8, 0))
+        slug_row.columnconfigure(1, weight=1)
+        self.f_slug = ttk.Entry(slug_row)
+        self.f_slug.grid(row=0, column=0, sticky="ew")
+        ttk.Label(slug_row, text=".webp").grid(row=0, column=1, sticky="w",
+                                               padx=(2, 0))
+        ttk.Button(slug_row, text="Из имени", width=8,
+                   command=self._slug_from_name).grid(row=0, column=2,
+                                                      padx=(8, 0))
+        suggested = translit_slug(src.stem)
+        if suggested:
+            self.f_slug.insert(0, suggested)
+
+        self.error = ttk.Label(fields, text="", foreground="#b00")
+        self.error.grid(row=5, column=0, columnspan=2, sticky="w", pady=(6, 0))
+
+        btns = ttk.Frame(fields)
+        btns.grid(row=6, column=0, columnspan=2, sticky="e", pady=(10, 0))
+        ttk.Button(btns, text="Отмена",
+                   command=self._cancel).pack(side="right")
+        ttk.Button(btns, text="Добавить",
+                   command=self._ok).pack(side="right", padx=(0, 8))
+
+        # Enter подтверждает в текстовых полях (не в «Описание» — там перенос)
+        self.f_name.bind("<Return>", lambda _e: self._ok())
+        self.f_slug.bind("<Return>", lambda _e: self._ok())
+        self.bind("<Escape>", lambda _e: self._cancel())
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+
+        # центрируем над родителем
+        self.update_idletasks()
+        x = app.winfo_rootx() + (app.winfo_width() - self.winfo_width()) // 2
+        y = app.winfo_rooty() + (app.winfo_height() - self.winfo_height()) // 2
+        self.geometry(f"+{max(0, x)}+{max(0, y)}")
+        self.f_name.focus_set()
+        self.f_name.select_range(0, "end")
+
+    def _cancel(self) -> None:
+        self.success = False
+        self.destroy()
+
+    def _show_thumb(self, path: Path) -> None:
+        try:
+            with Image.open(path) as im:
+                im = im.convert("RGB")
+                im.thumbnail((240, 180))
+                self._ref = ImageTk.PhotoImage(im)
+            self.preview.configure(image=self._ref, text="")
+        except Exception:
+            self.preview.configure(text="нет\nпревью")
+
+    def _slug_from_name(self) -> None:
+        slug = translit_slug(self.f_name.get())
+        if slug:
+            self.f_slug.delete(0, "end")
+            self.f_slug.insert(0, slug)
+
+    def _ok(self) -> None:
+        app = self.app
+        if app.ws is None:
+            return
+        name = self.f_name.get().strip()
+        description = self.f_desc.get("1.0", "end").strip()
+        badge = self.f_badge.get().strip()
+        slug = self.f_slug.get().strip().lower()
+        cat_index = self.f_cat.current()
+        if cat_index < 0 or cat_index >= len(self._cat_ids):
+            self.error.configure(text="Выберите категорию.")
+            return
+        if not name:
+            self.error.configure(text="Введите название товара.")
+            return
+        if not description:
+            self.error.configure(text="Введите описание товара.")
+            return
+        if not SLUG_RE.match(slug):
+            self.error.configure(
+                text="Имя файла: строчные латинские буквы, цифры, дефисы."
+            )
+            return
+        if app.ws.slug_taken(slug):
+            self.error.configure(
+                text=f"Товар «{slug}.webp» уже есть в каталоге."
+            )
+            return
+
+        self.error.configure(text="")
+        self.configure(cursor="watch")
+        self.update_idletasks()
+        try:
+            app.ws.add_product(
+                self._cat_ids[cat_index],
+                name=name, description=description,
+                slug=slug, badge=badge or None,
+                src_image=self.src,
+            )
+        except ValueError as exc:
+            self.configure(cursor="")
+            self.error.configure(text=str(exc))
+            return
+        except Exception as exc:
+            self.configure(cursor="")
+            self.error.configure(text=f"Ошибка обработки фото: {exc}")
+            return
+        self.configure(cursor="")
+
+        self.category_id = self._cat_ids[cat_index]
+        self.slug = slug
+        self.success = True
+        self.destroy()
+
+
+# ===========================================================================
+# Диалог настроек изображений
+# ===========================================================================
+
+class SettingsDialog(tk.Toplevel):
+    def __init__(self, app: EditorApp, ws: Workspace):
+        super().__init__(app)
+        self.ws = ws
+        self.title("Настройки изображений")
+        self.transient(app)
+        self.grab_set()
+        self.resizable(False, False)
+
+        body = ttk.Frame(self, padding=16)
+        body.pack(fill="both", expand=True)
+
+        ttk.Label(body, text="Максимальная ширина, px:").grid(
+            row=0, column=0, sticky="w", pady=4)
+        self.f_width = ttk.Spinbox(body, from_=400, to=4000, increment=100,
+                                   width=10)
+        self.f_width.grid(row=0, column=1, sticky="w", padx=(10, 0), pady=4)
+        self.f_width.delete(0, "end")
+        self.f_width.insert(0, str(ws.settings.get("max_width", 1200)))
+
+        ttk.Label(body, text="Качество webp (10–100):").grid(
+            row=1, column=0, sticky="w", pady=4)
+        self.f_quality = ttk.Spinbox(body, from_=10, to=100, increment=5,
+                                     width=10)
+        self.f_quality.grid(row=1, column=1, sticky="w", padx=(10, 0), pady=4)
+        self.f_quality.delete(0, "end")
+        self.f_quality.insert(0, str(ws.settings.get("quality", 80)))
+
+        ttk.Label(
+            body,
+            text="Применяется к новым фото при добавлении и замене.",
+            foreground="#777",
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
+
+        btns = ttk.Frame(body)
+        btns.grid(row=3, column=0, columnspan=2, sticky="e", pady=(14, 0))
+        ttk.Button(btns, text="Отмена", command=self.destroy).pack(side="right")
+        ttk.Button(btns, text="Сохранить",
+                   command=self._save).pack(side="right", padx=(0, 8))
+        self.bind("<Escape>", lambda _e: self.destroy())
+
+    def _save(self) -> None:
+        try:
+            width = int(self.f_width.get())
+            quality = int(self.f_quality.get())
+            if not (400 <= width <= 4000):
+                raise ValueError
+            if not (10 <= quality <= 100):
+                raise ValueError
+        except ValueError:
+            messagebox.showerror(
+                "Ошибка",
+                "Ширина: 400–4000, качество: 10–100.",
+                parent=self,
+            )
+            return
+        self.ws.save_settings({"max_width": width, "quality": quality})
+        self.destroy()
+
+
+# ===========================================================================
+# Диалог категорий
+# ===========================================================================
+
+class CategoriesDialog(tk.Toplevel):
+    def __init__(self, app: EditorApp, ws: Workspace, on_save=None):
+        super().__init__(app)
+        self.ws = ws
+        self.on_save = on_save
+        self.title("Категории каталога")
+        self.transient(app)
+        self.grab_set()
+        self.resizable(False, False)
+
+        body = ttk.Frame(self, padding=16)
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(1, weight=1)
+
+        ttk.Label(body, text="Категория:").grid(row=0, column=0, sticky="w",
+                                                pady=4)
+        self.f_pick = ttk.Combobox(body, state="readonly", width=36)
+        self.f_pick.grid(row=0, column=1, sticky="ew", padx=(10, 0), pady=4)
+        self._cat_ids = [c["id"] for c in ws.catalog["categories"]]
+        self.f_pick.configure(values=[c["title"] for c in
+                                      ws.catalog["categories"]])
+        if self._cat_ids:
+            self.f_pick.current(0)
+        self.f_pick.bind("<<ComboboxSelected>>", lambda _e: self._load())
+
+        ttk.Label(body, text="Название:").grid(row=1, column=0, sticky="w",
+                                               pady=4)
+        self.f_title = ttk.Entry(body, width=44)
+        self.f_title.grid(row=1, column=1, sticky="ew", padx=(10, 0), pady=4)
+
+        ttk.Label(body, text="Короткое:").grid(row=2, column=0, sticky="w",
+                                               pady=4)
+        self.f_short = ttk.Entry(body, width=44)
+        self.f_short.grid(row=2, column=1, sticky="ew", padx=(10, 0), pady=4)
+
+        ttk.Label(body, text="Описание:").grid(row=3, column=0, sticky="nw",
+                                               pady=4)
+        self.f_desc = tk.Text(body, width=44, height=4, wrap="word")
+        self.f_desc.grid(row=3, column=1, sticky="ew", padx=(10, 0), pady=4)
+
+        btns = ttk.Frame(body)
+        btns.grid(row=4, column=0, columnspan=2, sticky="e", pady=(14, 0))
+        ttk.Button(btns, text="Закрыть", command=self.destroy).pack(side="right")
+        ttk.Button(btns, text="Сохранить",
+                   command=self._save).pack(side="right", padx=(0, 8))
+
+        self._load()
+
+    def _current_id(self) -> str | None:
+        i = self.f_pick.current()
+        return self._cat_ids[i] if 0 <= i < len(self._cat_ids) else None
+
+    def _load(self) -> None:
+        cat_id = self._current_id()
+        cat = self.ws.find_category(cat_id) if cat_id else None
+        if not cat:
+            return
+        for entry in (self.f_title, self.f_short):
+            entry.delete(0, "end")
+        self.f_title.insert(0, cat["title"])
+        self.f_short.insert(0, cat["short"])
+        self.f_desc.delete("1.0", "end")
+        self.f_desc.insert("1.0", cat.get("description", ""))
+
+    def _save(self) -> None:
+        cat_id = self._current_id()
+        if not cat_id:
+            return
+        try:
+            self.ws.update_category(
+                cat_id,
+                title=self.f_title.get(),
+                short=self.f_short.get(),
+                description=self.f_desc.get("1.0", "end"),
+            )
+        except ValueError as exc:
+            messagebox.showerror("Ошибка", str(exc), parent=self)
+            return
+        # обновить заголовок в списке комбобокса
+        cat = self.ws.find_category(cat_id)
+        titles = [c["title"] for c in self.ws.catalog["categories"]]
+        self.f_pick.configure(values=titles)
+        i = self._cat_ids.index(cat_id)
+        self.f_pick.current(i)
+        if self.on_save:
+            self.on_save()
+        self._set_status(f"Категория сохранена: {cat['title']}")
+
+    def _set_status(self, text: str) -> None:
+        if isinstance(self.master, EditorApp):
+            self.master._set_status(text)
+
+
+# ===========================================================================
+
+def main() -> None:
+    app = EditorApp()
+    app.mainloop()
+
+
+if __name__ == "__main__":
+    main()
