@@ -212,6 +212,8 @@ class EditorApp(_Root):
                    command=self._add_photos).pack(side="left")
         ttk.Button(toolbar, text="Экспорт…",
                    command=self._export).pack(side="left", padx=(6, 0))
+        ttk.Button(toolbar, text="Категории…",
+                   command=self._categories_dialog).pack(side="left", padx=(6, 0))
         ttk.Button(toolbar, text="Настройки…",
                    command=self._settings_dialog).pack(side="left", padx=(6, 0))
         self.ws_label = ttk.Label(toolbar, text="", foreground="#555")
@@ -1099,6 +1101,8 @@ class SettingsDialog(tk.Toplevel):
 # ===========================================================================
 
 class CategoriesDialog(tk.Toplevel):
+    """Добавление, редактирование и удаление категорий каталога."""
+
     def __init__(self, app: EditorApp, ws: Workspace, on_save=None):
         super().__init__(app)
         self.ws = ws
@@ -1107,87 +1111,205 @@ class CategoriesDialog(tk.Toplevel):
         self.transient(app)
         self.grab_set()
         self.resizable(False, False)
+        self._mode = "edit"                 # "edit" | "new"
+        self._edit_id: str | None = None
 
         body = ttk.Frame(self, padding=16)
         body.pack(fill="both", expand=True)
         body.columnconfigure(1, weight=1)
 
-        ttk.Label(body, text="Категория:").grid(row=0, column=0, sticky="w",
-                                                pady=4)
-        self.f_pick = ttk.Combobox(body, state="readonly", width=36)
-        self.f_pick.grid(row=0, column=1, sticky="ew", padx=(10, 0), pady=4)
-        self._cat_ids = [c["id"] for c in ws.catalog["categories"]]
-        self.f_pick.configure(values=[c["title"] for c in
-                                      ws.catalog["categories"]])
-        if self._cat_ids:
-            self.f_pick.current(0)
-        self.f_pick.bind("<<ComboboxSelected>>", lambda _e: self._load())
+        # строка: выбор категории + кнопки «Добавить» / «Удалить»
+        pick_row = ttk.Frame(body)
+        pick_row.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        pick_row.columnconfigure(1, weight=1)
+        ttk.Label(pick_row, text="Категория:").grid(row=0, column=0, sticky="w")
+        self.f_pick = ttk.Combobox(pick_row, state="readonly")
+        self.f_pick.grid(row=0, column=1, sticky="ew", padx=(10, 8))
+        ttk.Button(pick_row, text="Добавить",
+                   command=self._start_new).grid(row=0, column=2, padx=(0, 4))
+        ttk.Button(pick_row, text="Удалить",
+                   command=self._delete).grid(row=0, column=3)
+        self.f_pick.bind("<<ComboboxSelected>>", self._on_pick)
 
         ttk.Label(body, text="Название:").grid(row=1, column=0, sticky="w",
                                                pady=4)
-        self.f_title = ttk.Entry(body, width=44)
+        self.f_title = ttk.Entry(body, width=46)
         self.f_title.grid(row=1, column=1, sticky="ew", padx=(10, 0), pady=4)
 
         ttk.Label(body, text="Короткое:").grid(row=2, column=0, sticky="w",
                                                pady=4)
-        self.f_short = ttk.Entry(body, width=44)
+        self.f_short = ttk.Entry(body, width=46)
         self.f_short.grid(row=2, column=1, sticky="ew", padx=(10, 0), pady=4)
 
-        ttk.Label(body, text="Описание:").grid(row=3, column=0, sticky="nw",
+        ttk.Label(body, text="Иконка:").grid(row=3, column=0, sticky="w",
+                                             pady=4)
+        self.f_icon = ttk.Entry(body, width=46)
+        self.f_icon.grid(row=3, column=1, sticky="ew", padx=(10, 0), pady=4)
+        ttk.Label(body, text="путь на сайте, напр. assets/img/icon-deli.webp "
+                             "(пусто — не менять)",
+                  foreground="#777").grid(row=4, column=1, sticky="w",
+                                          padx=(10, 0), pady=(0, 4))
+
+        ttk.Label(body, text="Описание:").grid(row=5, column=0, sticky="nw",
                                                pady=4)
-        self.f_desc = tk.Text(body, width=44, height=4, wrap="word")
-        self.f_desc.grid(row=3, column=1, sticky="ew", padx=(10, 0), pady=4)
+        self.f_desc = tk.Text(body, width=46, height=4, wrap="word")
+        self.f_desc.grid(row=5, column=1, sticky="ew", padx=(10, 0), pady=4)
+
+        self.error = ttk.Label(body, text="", foreground="#b00")
+        self.error.grid(row=6, column=0, columnspan=2, sticky="w",
+                        pady=(6, 0))
 
         btns = ttk.Frame(body)
-        btns.grid(row=4, column=0, columnspan=2, sticky="e", pady=(14, 0))
+        btns.grid(row=7, column=0, columnspan=2, sticky="e", pady=(14, 0))
         ttk.Button(btns, text="Закрыть", command=self.destroy).pack(side="right")
         ttk.Button(btns, text="Сохранить",
                    command=self._save).pack(side="right", padx=(0, 8))
 
-        for w in (self.f_title, self.f_short, self.f_desc):
+        for w in (self.f_title, self.f_short, self.f_icon, self.f_desc):
             _attach_edit_menu(w, is_text=isinstance(w, tk.Text))
 
+        self._reload_pick()
+        self._load()
+
+    # -- список в комбобоксе ---------------------------------------------
+
+    def _reload_pick(self, select_id: str | None = None) -> None:
+        cats = self.ws.catalog["categories"]
+        self._cat_ids = [c["id"] for c in cats]
+        titles = [c["title"] for c in cats]
+        if self._mode == "new":
+            self.f_pick.configure(values=["— Новая категория —"] + titles)
+            self.f_pick.current(0)
+            return
+        self.f_pick.configure(values=titles)
+        if select_id is None:
+            select_id = self._edit_id
+        if select_id in self._cat_ids:
+            self.f_pick.current(self._cat_ids.index(select_id))
+        elif self._cat_ids:
+            self.f_pick.current(0)
+            self._edit_id = self._cat_ids[0]
+        else:
+            self.f_pick.set("")
+            self._edit_id = None
+
+    def _on_pick(self, _event=None) -> None:
+        idx = self.f_pick.current()
+        if self._mode == "new":
+            if idx <= 0:
+                return                      # заглушка «— Новая категория —»
+            # пользователь выбрал существующую — выходим из режима «новая»
+            self._mode = "edit"
+            self._edit_id = self._cat_ids[idx - 1]
+            self._reload_pick(select_id=self._edit_id)
+        else:
+            if 0 <= idx < len(self._cat_ids):
+                self._edit_id = self._cat_ids[idx]
+        self.error.configure(text="")
         self._load()
 
     def _current_id(self) -> str | None:
-        i = self.f_pick.current()
-        return self._cat_ids[i] if 0 <= i < len(self._cat_ids) else None
+        return self._edit_id
+
+    # -- режимы ----------------------------------------------------------
+
+    def _start_new(self) -> None:
+        self._mode = "new"
+        self._edit_id = None
+        self._reload_pick()
+        for entry in (self.f_title, self.f_short, self.f_icon):
+            entry.delete(0, "end")
+        self.f_desc.delete("1.0", "end")
+        self.error.configure(text="")
+        self.f_title.focus_set()
 
     def _load(self) -> None:
-        cat_id = self._current_id()
-        cat = self.ws.find_category(cat_id) if cat_id else None
+        if self._mode != "edit" or not self._edit_id:
+            return
+        cat = self.ws.find_category(self._edit_id)
         if not cat:
             return
-        for entry in (self.f_title, self.f_short):
+        for entry in (self.f_title, self.f_short, self.f_icon):
             entry.delete(0, "end")
         self.f_title.insert(0, cat["title"])
         self.f_short.insert(0, cat["short"])
+        self.f_icon.insert(0, cat.get("icon", ""))
         self.f_desc.delete("1.0", "end")
         self.f_desc.insert("1.0", cat.get("description", ""))
 
     def _save(self) -> None:
-        cat_id = self._current_id()
-        if not cat_id:
+        title = self.f_title.get().strip()
+        short = self.f_short.get().strip()
+        icon = self.f_icon.get().strip()
+        description = self.f_desc.get("1.0", "end").strip()
+        if not title or not short:
+            self.error.configure(text="Название и короткое название обязательны.")
             return
         try:
-            self.ws.update_category(
-                cat_id,
-                title=self.f_title.get(),
-                short=self.f_short.get(),
-                description=self.f_desc.get("1.0", "end"),
-            )
+            if self._mode == "new":
+                cat = self.ws.add_category(
+                    title=title, short=short,
+                    description=description, icon=icon or None,
+                )
+                self._mode = "edit"
+                self._edit_id = cat["id"]
+                msg = f"Добавлена категория: {cat['title']}"
+            else:
+                if not self._edit_id:
+                    return
+                self.ws.update_category(
+                    self._edit_id,
+                    title=title, short=short,
+                    description=description, icon=icon or None,
+                )
+                cat = self.ws.find_category(self._edit_id)
+                msg = f"Категория сохранена: {cat['title']}"
         except ValueError as exc:
-            messagebox.showerror("Ошибка", str(exc), parent=self)
+            self.error.configure(text=str(exc))
             return
-        # обновить заголовок в списке комбобокса
-        cat = self.ws.find_category(cat_id)
-        titles = [c["title"] for c in self.ws.catalog["categories"]]
-        self.f_pick.configure(values=titles)
-        i = self._cat_ids.index(cat_id)
-        self.f_pick.current(i)
+        self.error.configure(text="")
+        self._reload_pick(select_id=self._edit_id)
+        self._load()
         if self.on_save:
             self.on_save()
-        self._set_status(f"Категория сохранена: {cat['title']}")
+        self._set_status(msg)
+
+    def _delete(self) -> None:
+        if self._mode == "new":
+            # «Удалить» в режиме новой категории = отмена
+            self._mode = "edit"
+            self._edit_id = None
+            self._reload_pick()
+            self._load()
+            return
+        if not self._edit_id:
+            return
+        cat = self.ws.find_category(self._edit_id)
+        if not cat:
+            return
+        if cat["products"]:
+            self.error.configure(
+                text=f"Нельзя удалить: в категории «{cat['title']}» товаров — "
+                     f"{len(cat['products'])}. Сначала перенесите их."
+            )
+            return
+        if not messagebox.askyesno(
+            "Удаление категории",
+            f"Удалить пустую категорию «{cat['title']}»?",
+            parent=self,
+        ):
+            return
+        try:
+            self.ws.delete_category(self._edit_id)
+        except ValueError as exc:
+            self.error.configure(text=str(exc))
+            return
+        self._edit_id = None
+        self._reload_pick()
+        self._load()
+        if self.on_save:
+            self.on_save()
+        self._set_status(f"Категория удалена: {cat['title']}")
 
     def _set_status(self, text: str) -> None:
         if isinstance(self.master, EditorApp):

@@ -512,7 +512,7 @@ class Workspace:
             img.unlink()
 
     def update_category(self, category_id: str, *, title: str, short: str,
-                        description: str) -> None:
+                        description: str, icon: str | None = None) -> None:
         cat = self.find_category(category_id)
         if cat is None:
             raise ValueError("Категория не найдена.")
@@ -524,6 +524,47 @@ class Workspace:
         cat["title"] = title
         cat["short"] = short
         cat["description"] = description
+        if icon and icon.strip():
+            cat["icon"] = icon.strip()
+        self.save_catalog()
+
+    def add_category(self, *, title: str, short: str, description: str = "",
+                     icon: str | None = None) -> dict:
+        """Новая категория (id генерируется из названия, при дубле — суффикс)."""
+        title = (title or "").strip()
+        short = (short or "").strip()
+        description = (description or "").strip()
+        if not title or not short:
+            raise ValueError("Название и короткое название категории обязательны.")
+        base = translit_slug(title) or "category"
+        cat_id, n = base, 2
+        while self.find_category(cat_id) is not None:
+            cat_id = f"{base}-{n}"
+            n += 1
+        cat = {
+            "id": cat_id,
+            "title": title,
+            "short": short,
+            "icon": (icon or "").strip() or f"assets/img/icon-{cat_id}.webp",
+            "description": description,
+            "products": [],
+        }
+        self.catalog["categories"].append(cat)
+        self.save_catalog()
+        return cat
+
+    def delete_category(self, category_id: str) -> None:
+        cat = self.find_category(category_id)
+        if cat is None:
+            raise ValueError("Категория не найдена.")
+        if cat["products"]:
+            raise ValueError(
+                f"Нельзя удалить: в категории «{cat['title']}» "
+                f"товаров — {len(cat['products'])}. Сначала перенесите их."
+            )
+        if len(self.catalog["categories"]) <= 1:
+            raise ValueError("Нельзя удалить последнюю категорию.")
+        self.catalog["categories"].remove(cat)
         self.save_catalog()
 
     # -- экспорт ----------------------------------------------------------
