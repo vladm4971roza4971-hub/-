@@ -11,6 +11,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import tkinter as tk
@@ -21,6 +22,7 @@ from catalog_core import (
     Workspace,
     translit_slug,
 )
+from grammar import GrammarError, apply_fixes, check_texts
 
 # --- Необязательная поддержка drag & drop ---------------------------------
 
@@ -194,6 +196,8 @@ class EditorApp(_Root):
         edit_menu = tk.Menu(menubar, tearoff=0)
         edit_menu.add_command(label="Добавить фото…", command=self._add_photos)
         edit_menu.add_command(label="Категории…", command=self._categories_dialog)
+        edit_menu.add_command(label="Проверить грамматику…",
+                              command=self._grammar_check)
         edit_menu.add_command(label="Настройки изображений…",
                               command=self._settings_dialog)
         menubar.add_cascade(label="Правка", menu=edit_menu)
@@ -214,6 +218,8 @@ class EditorApp(_Root):
                    command=self._export).pack(side="left", padx=(6, 0))
         ttk.Button(toolbar, text="Категории…",
                    command=self._categories_dialog).pack(side="left", padx=(6, 0))
+        ttk.Button(toolbar, text="Грамматика…",
+                   command=self._grammar_check).pack(side="left", padx=(6, 0))
         ttk.Button(toolbar, text="Настройки…",
                    command=self._settings_dialog).pack(side="left", padx=(6, 0))
         self.ws_label = ttk.Label(toolbar, text="", foreground="#555")
@@ -797,6 +803,125 @@ class EditorApp(_Root):
         ]
         messagebox.showinfo("Экспорт завершён", "\n".join(lines))
         self._set_status(f"Экспорт: {report['js_path']}")
+
+    # -- проверка грамматики ---------------------------------------------
+
+    def _grammar_check(self) -> None:
+        if self.ws is None or getattr(self, "_gc_running", False):
+            return
+        if not self._confirm_discard_or_save():
+            return
+
+        # собираем все тексты: категории (название/короткое/описание)
+        # и товары (название/описание)
+        segments: list[dict] = []
+        for cat in self.ws.catalog["categories"]:
+            for field, label in (("title", "название"),
+                                 ("short", "короткое название"),
+                                 ("description", "описание")):
+                text = (cat.get(field) or "").strip()
+                if text:
+                    segments.append({
+                        "kind": "category", "cat_id": cat["id"],
+                        "field": field,
+                        "where": f"Категория «{cat['title']}» — {label}",
+                        "text": text,
+                    })
+            for prod in cat["products"]:
+                for field, label in (("name", "название"),
+                                     ("description", "описание")):
+                    text = (prod.get(field) or "").strip()
+                    if text:
+                        segments.append({
+                            "kind": "product", "cat_id": cat["id"],
+                            "slug": prod["slug"], "field": field,
+                            "where": f"«{prod['name']}» — {label}",
+                            "text": text,
+                        })
+        if not segments:
+            messagebox.showinfo("Грамматика", "Нет текстов для проверки.",
+                                parent=self)
+            return
+
+        self._gc_running = True
+        self._gc_ws = self.ws
+        self._gc_progress = (0, len(segments))
+        self._gc_result: tuple | None = None
+        texts = [s["text"] for s in segments]
+        self.configure(cursor="watch")
+        self._set_status("Проверка грамматики: подготовка…")
+
+        def worker() -> None:
+            try:
+                res = check_texts(
+                    texts,
+                    progress=lambda d, t: setattr(
+                        self, "_gc_progress", (d, t)),
+                )
+                self._gc_result = ("ok", res)
+            except GrammarError as exc:
+                self._gc_result = ("err", str(exc))
+            except Exception as exc:            # неожиданное — не роняем всё
+                self._gc_result = ("err", f"Ошибка проверки: {exc}")
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.after(150, self._poll_grammar, segments)
+
+    def _poll_grammar(self, segments: list) -> None:
+        if self._gc_result is None:
+            done, total = self._gc_progress
+            if total:
+                pct = int(done * 100 / total)
+                self._set_status(
+                    f"Проверка грамматики… {pct}% ({done}/{total})")
+            self.after(200, self._poll_grammar, segments)
+            return
+        self.configure(cursor="")
+        self._gc_running = False
+        kind, payload = self._gc_result
+        self._gc_result = None
+        if kind == "err":
+            self._set_status("Проверка грамматики не выполнена")
+            messagebox.showerror("Грамматика", payload, parent=self)
+            return
+        if self._gc_ws is not self.ws:
+            self._set_status("Проверка отменена: рабочая папка изменилась")
+            return
+        results = payload
+        n = sum(len(r) for r in results)
+        if n == 0:
+            self._set_status("Грамматика: ошибок не найдено")
+            messagebox.showinfo("Грамматика", "Ошибок не найдено.",
+                                parent=self)
+            return
+        self._set_status(f"Грамматика: найдено ошибок — {n}")
+        GrammarResultsDialog(self, segments, results)
+
+    def _apply_grammar_fixes(self, segments: list, new_texts: list) -> int:
+        """Пишет исправленные тексты в каталог. Возвращает число изменений."""
+        if self.ws is None:
+            return 0
+        changed = 0
+        for i, seg in enumerate(segments):
+            new = new_texts[i]
+            if new == seg["text"]:
+                continue
+            changed += 1
+            if seg["kind"] == "product":
+                found = self.ws.find_product(seg["cat_id"], seg["slug"])
+                if found:
+                    found[1][seg["field"]] = new
+            else:
+                cat = self.ws.find_category(seg["cat_id"])
+                if cat:
+                    cat[seg["field"]] = new
+        if changed:
+            self.ws.save_catalog()
+            self._reload_tree()
+            if self.current_key:
+                self._load_product(*self.current_key)
+            self._set_status(f"Грамматика: исправлено текстов — {changed}")
+        return changed
 
     # -- диалоги ----------------------------------------------------------
 
@@ -1434,6 +1559,231 @@ class CategoryDeleteDialog(tk.Toplevel):
             self.parent.grab_set()
         except tk.TclError:
             pass
+
+
+# ===========================================================================
+# Окно предпросмотра грамматических исправлений
+# ===========================================================================
+
+def _repl_display(value: str) -> str:
+    """Как показывать замену в списке."""
+    if not value.strip():
+        return "(ничего — удалить)"
+    return value
+
+
+class GrammarResultsDialog(tk.Toplevel):
+    """Предпросмотр: где ошибка, что было, что станет; галочки и замены."""
+
+    def __init__(self, app: EditorApp, segments: list, results: list):
+        super().__init__(app)
+        self.app = app
+        self.segments = segments
+        self.title("Проверка грамматики — предпросмотр")
+        self.transient(app)
+        self.grab_set()
+        self.geometry("940x640")
+        self.minsize(760, 480)
+
+        # плоский список проблем
+        self.issues: list[dict] = []
+        for si, matches in enumerate(results):
+            text = segments[si]["text"]
+            for m in matches:
+                o, l = m["offset"], m["length"]
+                reps = m["replacements"]
+                self.issues.append({
+                    "si": si, "offset": o, "length": l,
+                    "fragment": text[o:o + l],
+                    "replacements": reps,
+                    "message": m["message"], "rule": m["rule"],
+                    # без варианта замены исправить автоматически нельзя
+                    "checked": bool(reps),
+                    "choice": 0 if reps else -1,
+                })
+
+        top = ttk.Frame(self, padding=(10, 8))
+        top.pack(fill="x")
+        ttk.Label(
+            top, wraplength=900, justify="left",
+            text=(f"Найдено ошибок: {len(self.issues)}. "
+                  "Галочкой (колонка «✓») отмечено, что исправить; "
+                  "клик по строке — контекст и выбор замены. "
+                  "«Применить» изменит только отмеченное."),
+        ).pack(anchor="w")
+
+        mid = ttk.Frame(self, padding=(10, 0))
+        mid.pack(fill="both", expand=True)
+        cols = ("check", "where", "was", "became")
+        self.tree = ttk.Treeview(mid, columns=cols, show="headings",
+                                 selectmode="browse")
+        heads = {"check": ("✓", 30), "where": ("Где", 240),
+                 "was": ("Было", 250), "became": ("Стало", 250)}
+        for c, (txt, w) in heads.items():
+            self.tree.heading(c, text=txt)
+            self.tree.column(c, width=w, anchor="w",
+                             stretch=(c != "check"))
+        vsb = ttk.Scrollbar(mid, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=vsb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+        self.tree.bind("<Button-1>", self._on_click)
+        self.tree.bind("<<TreeviewSelect>>", self._on_select)
+        self._shown: int | None = None
+
+        bottom = ttk.Frame(self, padding=10)
+        bottom.pack(fill="x")
+        self.detail = ttk.Label(bottom, text="Выберите строку выше.",
+                                wraplength=900, justify="left")
+        self.detail.pack(anchor="w")
+        repl_row = ttk.Frame(bottom)
+        repl_row.pack(anchor="w", pady=(6, 0))
+        ttk.Label(repl_row, text="Замена:").pack(side="left")
+        self.f_repl = ttk.Combobox(repl_row, state="readonly", width=62)
+        self.f_repl.pack(side="left", padx=(6, 0))
+        self.f_repl.bind("<<ComboboxSelected>>", self._on_repl)
+
+        btns = ttk.Frame(bottom)
+        btns.pack(fill="x", pady=(10, 0))
+        ttk.Button(btns, text="Отметить все",
+                   command=self._check_all).pack(side="left")
+        ttk.Button(btns, text="Снять все",
+                   command=self._uncheck_all).pack(side="left", padx=(6, 0))
+        self.btn_apply = ttk.Button(btns, text="Применить",
+                                    command=self._apply)
+        self.btn_apply.pack(side="right")
+        ttk.Button(btns, text="Закрыть",
+                   command=self.destroy).pack(side="right", padx=(0, 6))
+
+        self._fill()
+        self._update_apply_btn()
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
+
+    # -- строки ------------------------------------------------------------
+
+    def _row_values(self, iss: dict) -> tuple:
+        if iss["checked"] and 0 <= iss["choice"] < len(iss["replacements"]):
+            became = _repl_display(iss["replacements"][iss["choice"]])
+        else:
+            became = "— пропустить —"
+        where = self.segments[iss["si"]]["where"]
+        return ("✓" if iss["checked"] else "", where,
+                iss["fragment"], became)
+
+    def _fill(self) -> None:
+        self.tree.delete(*self.tree.get_children())
+        for i, iss in enumerate(self.issues):
+            self.tree.insert("", "end", iid=str(i),
+                             values=self._row_values(iss))
+
+    def _refresh_row(self, iid: str) -> None:
+        iss = self.issues[int(iid)]
+        self.tree.item(iid, values=self._row_values(iss))
+
+    def _on_click(self, event) -> None:
+        iid = self.tree.identify_row(event.y)
+        if not iid:
+            return
+        if self.tree.identify_column(event.x) == "#1":
+            iss = self.issues[int(iid)]
+            if iss["replacements"]:
+                iss["checked"] = not iss["checked"]
+                if iss["checked"] and iss["choice"] < 0:
+                    iss["choice"] = 0
+                self._refresh_row(iid)
+                self._update_apply_btn()
+
+    def _on_select(self, _event=None) -> None:
+        sel = self.tree.selection()
+        if sel:
+            self._show_issue(sel[0])
+
+    def _show_issue(self, iid: str) -> None:
+        self._shown = int(iid)
+        iss = self.issues[self._shown]
+        text = self.segments[iss["si"]]["text"]
+        o, l = iss["offset"], iss["length"]
+        before = text[max(0, o - 60):o]
+        after = text[o + l:o + l + 60]
+        ctx = (("…" if o > 60 else "") + before + "«" + iss["fragment"]
+               + "»" + after + ("…" if o + l + 60 < len(text) else ""))
+        why = iss["message"] or iss["rule"] or "Ошибка"
+        self.detail.configure(
+            text=f"{self.segments[iss['si']]['where']}\n{ctx}\n→ {why}")
+        vals = (["— не исправлять —"]
+                + [_repl_display(r) for r in iss["replacements"]])
+        self.f_repl.configure(values=vals)
+        sel = 0 if not iss["checked"] else iss["choice"] + 1
+        if 0 <= sel < len(vals):
+            self.f_repl.current(sel)
+
+    def _on_repl(self, _event=None) -> None:
+        if self._shown is None:
+            return
+        idx = self.f_repl.current()
+        iss = self.issues[self._shown]
+        if idx <= 0:
+            iss["checked"] = False
+        else:
+            iss["checked"] = True
+            iss["choice"] = idx - 1
+        self._refresh_row(str(self._shown))
+        self._update_apply_btn()
+
+    def _check_all(self) -> None:
+        for iss in self.issues:
+            if iss["replacements"]:
+                iss["checked"] = True
+                if iss["choice"] < 0:
+                    iss["choice"] = 0
+        self._redraw_all()
+
+    def _uncheck_all(self) -> None:
+        for iss in self.issues:
+            iss["checked"] = False
+        self._redraw_all()
+
+    def _redraw_all(self) -> None:
+        for i in range(len(self.issues)):
+            self._refresh_row(str(i))
+        self._update_apply_btn()
+
+    def _checked_count(self) -> int:
+        return sum(1 for i in self.issues if i["checked"])
+
+    def _update_apply_btn(self) -> None:
+        n = self._checked_count()
+        self.btn_apply.configure(
+            text=f"Применить отмеченные ({n})",
+            state="normal" if n else "disabled",
+        )
+
+    # -- применение --------------------------------------------------------
+
+    def _apply(self) -> None:
+        n = self._checked_count()
+        if not n:
+            return
+        new_texts = [seg["text"] for seg in self.segments]
+        by_seg: dict[int, list[dict]] = {}
+        for iss in self.issues:
+            if iss["checked"] and 0 <= iss["choice"] < len(iss["replacements"]):
+                by_seg.setdefault(iss["si"], []).append({
+                    "offset": iss["offset"],
+                    "length": iss["length"],
+                    "value": iss["replacements"][iss["choice"]],
+                })
+        for si, fixes in by_seg.items():
+            new_texts[si] = apply_fixes(new_texts[si], fixes)
+
+        changed = self.app._apply_grammar_fixes(self.segments, new_texts)
+        self.destroy()
+        messagebox.showinfo(
+            "Грамматика",
+            f"Исправлено текстов: {changed}.\n"
+            "Предыдущая версия каталога — catalog.json.bak.",
+            parent=self.app,
+        )
 
 
 # ===========================================================================
