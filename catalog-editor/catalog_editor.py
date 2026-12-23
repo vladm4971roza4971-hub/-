@@ -20,6 +20,7 @@ from tkinter import filedialog, messagebox, ttk
 from catalog_core import (
     SLUG_RE,
     Workspace,
+    match_source_base,
     migrate_legacy_workspace,
     translit_slug,
 )
@@ -62,6 +63,7 @@ IMAGE_FILETYPES = [
     ("Изображения", "*.jpg *.jpeg *.png *.webp *.bmp *.tif *.tiff"),
     ("Все файлы", "*.*"),
 ]
+IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff")
 
 
 def _load_app_cfg() -> dict:
@@ -195,6 +197,8 @@ class EditorApp(_Root):
 
         edit_menu = tk.Menu(menubar, tearoff=0)
         edit_menu.add_command(label="Добавить фото…", command=self._add_photos)
+        edit_menu.add_command(label="Заменить фото пачкой…",
+                              command=self._batch_replace)
         edit_menu.add_command(label="Категории…", command=self._categories_dialog)
         edit_menu.add_command(label="Проверить грамматику…",
                               command=self._grammar_check)
@@ -214,6 +218,8 @@ class EditorApp(_Root):
         toolbar.pack(fill="x")
         ttk.Button(toolbar, text="Добавить фото…",
                    command=self._add_photos).pack(side="left")
+        ttk.Button(toolbar, text="Заменить пачкой…",
+                   command=self._batch_replace).pack(side="left", padx=(6, 0))
         ttk.Button(toolbar, text="Экспорт…",
                    command=self._export).pack(side="left", padx=(6, 0))
         ttk.Button(toolbar, text="Категории…",
@@ -720,14 +726,26 @@ class EditorApp(_Root):
         except Exception:
             files = [event.data]
         images = [
-            f for f in files
-            if Path(f).suffix.lower()
-            in (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff")
+            f for f in files if Path(f).suffix.lower() in IMAGE_EXTS
         ]
         if not images:
             self._set_status("Перетащите файлы-изображения (jpg, png, webp…)")
             return
+        # Пачка из нескольких файлов: можно заменить фото существующих
+        # товаров (с предпросмотром) — или добавить новые, как раньше.
+        batch = False
+        if len(images) > 1:
+            batch = messagebox.askyesno(
+                "Пачка фото",
+                f"Перетащено файлов: {len(images)}.\n\n"
+                "Да — заменить фото существующих товаров (с предпросмотром).\n"
+                "Нет — добавить как новые товары, как обычно.",
+                parent=self,
+            )
         if not self._confirm_discard_or_save():
+            return
+        if batch:
+            self._batch_replace_files([Path(f) for f in images])
             return
         for raw in images:
             if not self._add_one_photo(Path(raw)):
@@ -756,6 +774,60 @@ class EditorApp(_Root):
             return
         self._show_thumb(self.ws.image_path(slug))
         self._set_status(f"Фото заменено: {slug}.webp")
+
+    # -- пакетная замена фото ---------------------------------------------
+
+    def _batch_replace(self) -> None:
+        """Папка с исходниками → предпросмотр сопоставлений → замена."""
+        if self.ws is None:
+            return
+        if not self._products():
+            self._set_status("Сначала добавьте товары — заменять пока нечего.")
+            return
+        kwargs = {}
+        start = _recall_dir("last_open_dir")
+        if start:
+            kwargs["initialdir"] = start
+        folder = filedialog.askdirectory(title="Папка с исходными фото", **kwargs)
+        if not folder:
+            return
+        _remember_dir("last_open_dir", folder)
+        files = sorted(
+            p for p in Path(folder).iterdir()
+            if p.is_file() and p.suffix.lower() in IMAGE_EXTS
+        )
+        if not files:
+            messagebox.showinfo(
+                "Пусто", "В папке нет файлов-изображений.", parent=self)
+            return
+        self._batch_replace_files(files)
+
+    def _batch_replace_files(self, files: list) -> None:
+        if self.ws is None:
+            return
+        if not self._products():
+            self._set_status("Заменять нечего — в каталоге нет товаров.")
+            return
+        BatchReplaceDialog(self, [Path(f) for f in files])
+
+    def _products(self) -> list:
+        if self.ws is None:
+            return []
+        out: list = []
+        for cat in self.ws.catalog.get("categories", []):
+            out.extend(cat.get("products", []))
+        return out
+
+    def _batch_done(self, replaced: list, stats: str) -> None:
+        """После применения: обновить дерево, превью и статус."""
+        sel = None
+        if self.current_key:
+            sel = f"p:{self.current_key[0]}:{self.current_key[1]}"
+        self._reload_tree(select=sel)
+        if (self.ws and self.current_key
+                and self.current_key[1] in replaced):
+            self._show_thumb(self.ws.image_path(self.current_key[1]))
+        self._set_status(stats)
 
     def _delete_current(self) -> None:
         if self.ws is None or self.current_key is None:
@@ -1809,6 +1881,225 @@ class GrammarResultsDialog(tk.Toplevel):
             "Предыдущая версия каталога — catalog.json.bak.",
             parent=self.app,
         )
+
+
+# ===========================================================================
+# Пакетная замена фото: предпросмотр и применение
+# ===========================================================================
+
+def _checker_draw(canvas: tk.Canvas) -> None:
+    """Шахматный фон — видно прозрачные области фото."""
+    w = canvas.winfo_reqwidth()
+    h = canvas.winfo_reqheight()
+    sq = 8
+    for i, x in enumerate(range(0, w, sq)):
+        for j, y in enumerate(range(0, h, sq)):
+            if (i + j) % 2:
+                canvas.create_rectangle(
+                    x, y, x + sq, y + sq,
+                    fill="#dcdcdc", outline="#dcdcdc")
+
+
+def _thumb_show(canvas: tk.Canvas, path: Path) -> None:
+    """Миниатюра файла на канвасе (альфа-канал виден на шахматке)."""
+    img = Image.open(path).convert("RGBA")
+    img.thumbnail((canvas.winfo_reqwidth(), canvas.winfo_reqheight()))
+    photo = ImageTk.PhotoImage(img)
+    canvas.image = photo  # ссылка, чтобы сборщик мусора не удалил
+    canvas.create_image(
+        (canvas.winfo_reqwidth() - photo.width()) // 2,
+        (canvas.winfo_reqheight() - photo.height()) // 2,
+        anchor="nw", image=photo)
+
+
+class BatchReplaceDialog(tk.Toplevel):
+    """Предпросмотр пакетной замены: файл → товар, галочки, переназначение."""
+
+    def __init__(self, app, files):
+        super().__init__(app)
+        self.app = app
+        self.files = list(files)
+        self.products = app._products()
+        self.rows: list[dict] = []
+
+        self.title("Заменить фото пачкой")
+        self.geometry("940x620")
+        self.transient(app)
+        self.grab_set()
+
+        tk.Label(
+            self, justify="left", anchor="w",
+            text=(f"Файлов: {len(files)}. Отметьте, что заменить: слева — "
+                  "старое фото, справа — новое (прозрачный фон виден на "
+                  "шахматке). Товар переназначается в списке."),
+        ).pack(fill="x", padx=12, pady=(10, 6))
+
+        body = tk.Frame(self)
+        body.pack(fill="both", expand=True, padx=12)
+
+        canvas = tk.Canvas(body, highlightthickness=0)
+        vsb = tk.Scrollbar(body, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=vsb.set)
+        vsb.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+
+        inner = tk.Frame(canvas)
+        win = canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>",
+                   lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>",
+                    lambda e: canvas.itemconfigure(win, width=e.width))
+
+        seen: dict[str, int] = {}
+        for src in self.files:
+            self._add_row(inner, src, seen)
+
+        bottom = tk.Frame(self)
+        bottom.pack(fill="x", padx=12, pady=(8, 12))
+        self.btn_apply = tk.Button(bottom, text="Применить",
+                                   command=self._apply)
+        self.btn_apply.pack(side="right")
+        tk.Button(bottom, text="Отмена",
+                  command=self.destroy).pack(side="right", padx=8)
+        self._update_count()
+
+        canvas.bind_all("<MouseWheel>",
+                        lambda e: canvas.yview_scroll(
+                            int(-1 * (e.delta / 120)), "units"))
+
+    def destroy(self) -> None:
+        try:
+            self.unbind_all("<MouseWheel>")
+        except Exception:
+            pass
+        super().destroy()
+
+    # -- строки ------------------------------------------------------------
+
+    def _index_of(self, slug) -> int | None:
+        if not slug:
+            return None
+        for i, p in enumerate(self.products):
+            if p.get("slug") == slug:
+                return i
+        return None
+
+    def _add_row(self, parent, src: Path, seen: dict) -> None:
+        cands = match_source_base(src.stem, self.products)
+        slug = cands[0] if len(cands) == 1 else None
+        dup = bool(slug and slug in seen)
+        if slug:
+            seen[slug] = seen.get(slug, 0) + 1
+
+        row = tk.Frame(parent, bd=1, relief="groove", padx=6, pady=4)
+        row.pack(fill="x", pady=3, padx=2)
+
+        var = tk.BooleanVar(value=bool(slug) and not dup)
+        tk.Checkbutton(row, variable=var,
+                       command=self._update_count).pack(side="left")
+
+        old_box = tk.Canvas(row, width=104, height=78, highlightthickness=0)
+        old_box.pack(side="left", padx=(2, 6))
+        self._draw_old(old_box, slug)
+
+        tk.Label(row, text="→").pack(side="left")
+
+        new_box = tk.Canvas(row, width=104, height=78, highlightthickness=0)
+        new_box.pack(side="left", padx=(6, 8))
+        _checker_draw(new_box)
+        try:
+            _thumb_show(new_box, src)
+        except Exception:
+            new_box.create_text(52, 39, text="не читается", fill="#c00")
+
+        info = tk.Frame(row)
+        info.pack(side="left", fill="both", expand=True)
+
+        names = ["— не заменять —"] + [
+            p.get("name") or p.get("slug", "") for p in self.products]
+        combo = ttk.Combobox(info, values=names, state="readonly")
+        combo.pack(fill="x")
+        idx = self._index_of(slug)
+        combo.current(0 if idx is None else idx + 1)
+
+        rec = {"src": src, "var": var, "slug": slug, "box": old_box,
+               "combo": combo, "dup": dup}
+        combo.bind("<<ComboboxSelected>>",
+                   lambda _e, r=rec: self._on_combo(r))
+
+        note = tk.Label(info, anchor="w", fg="#666")
+        note.pack(fill="x")
+        rec["note"] = note
+        self.rows.append(rec)
+        self._update_note(rec)
+
+    def _draw_old(self, box: tk.Canvas, slug) -> None:
+        box.delete("all")
+        _checker_draw(box)
+        if not slug:
+            box.create_text(52, 39, text="—", fill="#888")
+            return
+        path = self.app.ws.image_path(slug)
+        if path.exists():
+            try:
+                _thumb_show(box, path)
+                return
+            except Exception:
+                pass
+        box.create_text(52, 39, text="нет фото", fill="#888")
+
+    def _update_note(self, rec: dict) -> None:
+        parts = [f"файл: {rec['src'].name}"]
+        if not rec["slug"]:
+            parts.append("· без совпадения — выберите товар вручную")
+        elif rec["dup"]:
+            parts.append("· дубль товара — галочка снята")
+        rec["note"].configure(text="   ".join(parts))
+
+    def _on_combo(self, rec: dict) -> None:
+        i = rec["combo"].current()
+        rec["slug"] = None if i <= 0 else self.products[i - 1].get("slug")
+        rec["dup"] = False
+        self._draw_old(rec["box"], rec["slug"])
+        self._update_note(rec)
+        self._update_count()
+
+    # -- применение --------------------------------------------------------
+
+    def _checked(self) -> list:
+        return [r for r in self.rows if r["var"].get() and r["slug"]]
+
+    def _update_count(self) -> None:
+        n = len(self._checked())
+        self.btn_apply.configure(
+            text=f"Применить ({n})",
+            state="normal" if n else "disabled",
+        )
+
+    def _apply(self) -> None:
+        pending = self._checked()
+        if not pending:
+            messagebox.showinfo(
+                "Нечего применять", "Отметьте хотя бы одну замену.",
+                parent=self)
+            return
+        replaced: list = []
+        failed = 0
+        for rec in pending:
+            try:
+                self.app.ws.replace_image(rec["src"], rec["slug"])
+                replaced.append(rec["slug"])
+            except Exception:
+                failed += 1
+        unmatched = sum(1 for r in self.rows if not r["slug"])
+        skipped = sum(1 for r in self.rows
+                      if r["slug"] and not r["var"].get())
+        stats = (f"заменено фото — {len(replaced)}"
+                 + (f", пропущено — {skipped}" if skipped else "")
+                 + (f", без совпадения — {unmatched}" if unmatched else "")
+                 + (f", ошибок — {failed}" if failed else ""))
+        self.destroy()
+        self.app._batch_done(replaced, stats)
 
 
 # ===========================================================================

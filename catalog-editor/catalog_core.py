@@ -96,6 +96,69 @@ def validate_product(name: str, description: str, slug: str) -> tuple[str, str, 
 
 
 # ---------------------------------------------------------------------------
+# Пакетная замена фото: сопоставление имён файлов с товарами
+# ---------------------------------------------------------------------------
+
+def normalize_name(text: str) -> str:
+    """Нормализация имени для сравнения: нижний регистр, ё→е, прочее → пробел."""
+    text = (text or "").strip().lower().replace("ё", "е")
+    text = re.sub(r"[^0-9a-zа-я]+", " ", text)
+    return " ".join(text.split())
+
+
+def match_source_base(base: str, products: list) -> list[str]:
+    """Кандидаты-товары для имени исходного файла (без расширения).
+
+    1) транслит имени совпадает со слагом товара;
+    2) нормализованное имя файла == нормализованное название товара;
+    3) по наборам слов (порядок не важен), название ≥6 символов:
+       равенство наборов → точное совпадение перестановкой;
+       полное название ⊆ имени файла → файл целиком про товар;
+       имя файла ⊆ названия → файл — фрагмент названия.
+
+    Возвращает список slug-кандидатов: ровно один — автосопоставление,
+    больше одного или ни одного — выбор за пользователем в предпросмотре.
+    """
+    norm = normalize_name(base)
+    if not norm:
+        return []
+    slug_guess = translit_slug(base)
+    exact: list[str] = []
+    for p in products:
+        slug = p.get("slug") or ""
+        if not slug:
+            continue
+        if slug == slug_guess or normalize_name(p.get("name") or "") == norm:
+            if slug not in exact:
+                exact.append(slug)
+    if exact:
+        return exact
+    # Шаг 3: по наборам слов (порядок не важен). Уровни приоритета;
+    # несколько кандидатов на уровне — выбор за пользователем.
+    file_tokens = set(norm.split())
+    if not file_tokens:
+        return []
+    equal: list[str] = []       # наборы слов совпали (перестановка)
+    contains: list[str] = []    # полное название содержится в имени файла
+    fragment: list[str] = []    # имя файла — фрагмент названия
+    for p in products:
+        slug = p.get("slug") or ""
+        pname = normalize_name(p.get("name") or "")
+        if not slug or len(pname) < 6:
+            continue
+        ptokens = set(pname.split())
+        if not ptokens:
+            continue
+        if ptokens == file_tokens:
+            equal.append(slug)
+        elif ptokens < file_tokens:
+            contains.append(slug)
+        elif file_tokens < ptokens:
+            fragment.append(slug)
+    return equal or contains or fragment or []
+
+
+# ---------------------------------------------------------------------------
 # Генерация products.js
 # ---------------------------------------------------------------------------
 
@@ -413,6 +476,19 @@ class Workspace:
             else:
                 im.save(out, "WEBP", quality=quality, method=6)
         return out
+
+    def replace_image(self, src: str | Path, slug: str) -> Path:
+        """Замена фото существующего товара: старый webp → .bak, новый пережим.
+
+        Прозрачность нового файла сохраняется (см. convert_image).
+        """
+        old = self.image_path(slug)
+        if old.exists():
+            try:
+                Path(str(old) + ".bak").write_bytes(old.read_bytes())
+            except OSError:
+                pass  # бэкап — страховка; его отсутствие не ломает замену
+        return self.convert_image(src, slug)
 
     # -- товары -----------------------------------------------------------
 
