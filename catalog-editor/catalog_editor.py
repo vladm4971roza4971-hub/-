@@ -20,6 +20,7 @@ from tkinter import filedialog, messagebox, ttk
 from catalog_core import (
     SLUG_RE,
     Workspace,
+    migrate_legacy_workspace,
     translit_slug,
 )
 from grammar import GrammarError, apply_fixes, check_texts
@@ -56,7 +57,6 @@ else:
         pass
 
 APP_CONFIG = Path.home() / ".catalog_editor.json"
-DEFAULT_WORKSPACE = Path.home() / "Каталог колбасы"
 
 IMAGE_FILETYPES = [
     ("Изображения", "*.jpg *.jpeg *.png *.webp *.bmp *.tif *.tiff"),
@@ -371,17 +371,40 @@ class EditorApp(_Root):
 
     def _init_workspace(self) -> None:
         cfg = _load_app_cfg()
-        path = cfg.get("workspace")
-        if not path or not Path(path).exists():
-            path = str(DEFAULT_WORKSPACE)
+        saved = cfg.get("workspace")
+        legacy = Path.home() / "Каталог колбасы"   # старый путь по умолчанию
+        target = _app_dir()                        # папка программы (exe/скрипт)
+        note = ""
+
+        if saved and Path(saved).exists() and Path(saved) != legacy:
+            path = Path(saved)                     # свою папку не трогаем
+        else:
+            # папка по умолчанию — рядом с программой; данные из старой
+            # папки в профиле переносим сюда один раз
+            path = target
+            if (
+                not (target / "catalog.json").exists()
+                and (legacy / "catalog.json").exists()
+            ):
+                status = migrate_legacy_workspace(legacy, target)
+                if status == "fail":
+                    path = legacy                  # не перенеслось — по-старому
+                elif status == "partial":
+                    note = ("Рабочая папка — рядом с программой, но часть "
+                            "фото не скопировалась; они остались в "
+                            f"«{legacy}».")
+                elif status == "ok":
+                    note = "Данные перенесены в папку программы."
         try:
-            self._open_workspace(Path(path), initial=True)
+            self._open_workspace(path, initial=True)
         except Exception as exc:
             messagebox.showerror(
                 "Ошибка открытия",
                 f"Не удалось открыть рабочую папку:\n{path}\n\n{exc}",
             )
             raise SystemExit(1)
+        if note:
+            self._set_status(note)
 
     def _open_workspace(self, path: Path, initial: bool = False) -> bool:
         if not initial and not self._confirm_discard_or_save():

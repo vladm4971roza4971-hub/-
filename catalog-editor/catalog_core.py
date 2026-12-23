@@ -630,3 +630,34 @@ class Workspace:
             "copied": copied,
             "missing": missing,
         }
+
+
+def migrate_legacy_workspace(legacy: Path, target: Path) -> str:
+    """Однократный перенос данных из старой папки в новую.
+
+    Копирует catalog.json (+ .bak) и products/. Возвращает:
+    "ok" — перенесено полностью (или переносить нечего),
+    "partial" — каталог скопирован, часть файлов фото нет,
+    "fail" — каталог скопировать не удалось.
+    """
+    if legacy.resolve() == target.resolve():
+        return "ok"
+    target.mkdir(parents=True, exist_ok=True)
+    try:
+        shutil.copy2(legacy / CATALOG_FILENAME, target / CATALOG_FILENAME)
+    except OSError:
+        return "fail"
+    try:
+        bak = legacy / (CATALOG_FILENAME + BACKUP_SUFFIX)
+        if bak.exists():
+            shutil.copy2(bak, target / (CATALOG_FILENAME + BACKUP_SUFFIX))
+    except OSError:
+        pass
+    src_products = legacy / PRODUCTS_DIRNAME
+    if src_products.is_dir():
+        try:
+            shutil.copytree(src_products, target / PRODUCTS_DIRNAME,
+                            dirs_exist_ok=True)
+        except OSError:
+            return "partial"
+    return "ok"
