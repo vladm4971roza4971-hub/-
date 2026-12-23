@@ -369,6 +369,9 @@ class EditorApp(_Root):
 
         for widget in (self.f_name, self.f_desc, self.f_badge, self.f_slug):
             widget.bind("<KeyRelease>", self._mark_dirty)
+            # вставка/вырезание мышью (правый клик) не даёт <KeyRelease>
+            widget.bind("<<Paste>>", self._mark_dirty)
+            widget.bind("<<Cut>>", self._mark_dirty)
             _attach_edit_menu(widget, is_text=isinstance(widget, tk.Text))
 
         self._set_form_enabled(False)
@@ -861,6 +864,10 @@ class EditorApp(_Root):
         if self.ws is None:
             return
         if not self._confirm_discard_or_save():
+            return
+        # подстраховка: содержимое формы в каталог перед экспортом,
+        # даже если отметка «не сохранено» по какой-то причине не сработала
+        if not self._save_form():
             return
         start = _recall_dir("last_export_dir") or str(_app_dir())
         dest = filedialog.askdirectory(
