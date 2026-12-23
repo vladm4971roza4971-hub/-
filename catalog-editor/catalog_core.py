@@ -158,6 +158,41 @@ def match_source_base(base: str, products: list) -> list[str]:
     return equal or contains or fragment or []
 
 
+def format_file_size(nbytes: int) -> str:
+    """Вес файла для подписи под превью: «0.42 МБ» / «430 КБ».
+
+    МБ — начиная с 100 КБ (обычные фото), мельче — килобайты.
+    """
+    if nbytes >= 100 * 1024:
+        return f"{nbytes / (1024 * 1024):.2f} МБ"
+    return f"{max(1, round(nbytes / 1024))} КБ"
+
+
+def make_square_image(src: str | Path, dst: str | Path, side: int,
+                      quality: int) -> None:
+    """Фото → квадрат side×side БЕЗ обрезки: вписать целиком (только
+    уменьшение, без увеличения), прозрачные поля по краям — тема сайта
+    переключается, залитый белым край сразу виден.
+    """
+    from PIL import Image, ImageOps
+
+    with Image.open(src) as im:
+        im = ImageOps.exif_transpose(im)
+        im = im.convert("RGBA")
+        # уменьшаем, только если не влезает (мелкие не размываем)
+        if im.width > side or im.height > side:
+            scale = side / max(im.width, im.height)
+            new_w = max(1, round(im.width * scale))
+            new_h = max(1, round(im.height * scale))
+            im = im.resize((new_w, new_h), Image.LANCZOS)
+        canvas = Image.new("RGBA", (side, side), (0, 0, 0, 0))
+        canvas.paste(
+            im, ((side - im.width) // 2, (side - im.height) // 2))
+        Path(dst).parent.mkdir(parents=True, exist_ok=True)
+        canvas.save(dst, "WEBP", quality=quality,
+                    alpha_quality=100, method=6)
+
+
 # ---------------------------------------------------------------------------
 # Генерация products.js
 # ---------------------------------------------------------------------------
@@ -679,10 +714,18 @@ class Workspace:
 
     # -- экспорт ----------------------------------------------------------
 
-    def export(self, dest: str | Path | None = None) -> dict:
-        """Пишет products.js и картинки в папку назначения (по умолчанию export/)."""
+    def export(self, dest: str | Path | None = None,
+               square: int | None = None) -> dict:
+        """Пишет products.js и картинки в папку назначения (по умолчанию export/).
+
+        square — сторона квадрата в px: каждое фото пережимается в
+        side×side без обрезки (прозрачные поля); файлы в рабочей папке
+        не трогаются. None — копировать как есть.
+        """
         dest = Path(dest) if dest else self.export_dir
         dest.mkdir(parents=True, exist_ok=True)
+        square = int(square) if square and int(square) >= 64 else None
+        quality = int(self.settings.get("quality", DEFAULT_SETTINGS["quality"]))
 
         js_path = dest / "products.js"
         if js_path.exists():
@@ -699,16 +742,24 @@ class Workspace:
             total += 1
             src = self.image_path(prod["slug"])
             if src.exists():
-                shutil.copy2(src, img_dir / src.name)
+                if square:
+                    make_square_image(src, img_dir / src.name, square, quality)
+                else:
+                    shutil.copy2(src, img_dir / src.name)
                 copied.append(prod["slug"])
             else:
                 missing.append(prod["slug"])
 
         # файл-инструкция рядом с результатом — куда что класть на сайт
+        square_note = (
+            f"Фото пережаты в квадрат {square}×{square} (без обрезки,\r\n"
+            "прозрачные поля по краям).\r\n\r\n" if square else ""
+        )
         (dest / "ИНСТРУКЦИЯ.txt").write_text(
             "КУДА ЗАГРУЖАТЬ НА САЙТ\r\n"
             "========================\r\n"
             "\r\n"
+            + square_note +
             "1. products.js — заменить файл в той папке сайта, откуда его\r\n"
             "   грузит тег <script src=\"...\"> (обычно папка js/ или корень).\r\n"
             "\r\n"
@@ -737,6 +788,7 @@ class Workspace:
             "total": total,
             "copied": copied,
             "missing": missing,
+            "square": square,
         }
 
 

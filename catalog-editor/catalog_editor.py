@@ -20,6 +20,7 @@ from tkinter import filedialog, messagebox, ttk
 from catalog_core import (
     SLUG_RE,
     Workspace,
+    format_file_size,
     match_source_base,
     migrate_legacy_workspace,
     translit_slug,
@@ -274,14 +275,17 @@ class EditorApp(_Root):
             relief="sunken", width=32,
         )
         self.preview.grid(row=1, column=0, sticky="nsw", padx=(0, 12), pady=(4, 0))
+        self.thumb_info = ttk.Label(form, text="", foreground="#555")
+        self.thumb_info.grid(row=2, column=0, sticky="w",
+                             padx=(0, 12), pady=(2, 0))
         ttk.Button(form, text="Заменить фото…",
-                   command=self._replace_photo).grid(row=2, column=0,
+                   command=self._replace_photo).grid(row=3, column=0,
                                                      sticky="w", pady=(6, 0),
                                                      padx=(0, 12))
 
         # Поля (правая колонка)
         fields = ttk.Frame(form)
-        fields.grid(row=0, column=1, rowspan=3, sticky="nsew", pady=(0, 0))
+        fields.grid(row=0, column=1, rowspan=4, sticky="nsew", pady=(0, 0))
         fields.columnconfigure(1, weight=1)
         fields.rowconfigure(3, weight=1)
 
@@ -555,6 +559,7 @@ class EditorApp(_Root):
             self.f_cat.set("")
             self.preview.configure(image="", text="нет фото")
             self._thumb_ref = None
+            self.thumb_info.configure(text="")
             self.dirty_label.configure(text="")
         finally:
             self._loading = False
@@ -602,16 +607,20 @@ class EditorApp(_Root):
         try:
             if path and path.exists():
                 with Image.open(path) as im:
+                    w, h = im.size
                     if im.mode not in ("RGB", "RGBA"):
                         im = im.convert("RGBA")
                     im.thumbnail((260, 200))
                     self._thumb_ref = ImageTk.PhotoImage(im)
                 self.preview.configure(image=self._thumb_ref, text="")
+                self.thumb_info.configure(
+                    text=f"{w}×{h} · {format_file_size(path.stat().st_size)}")
                 return
         except Exception:
             pass
         self._thumb_ref = None
         self.preview.configure(image="", text=note or "фото не найдено\nв рабочей папке")
+        self.thumb_info.configure(text="")
 
     def _mark_dirty(self, _event=None) -> None:
         if self._loading or self.current_key is None:
@@ -869,19 +878,22 @@ class EditorApp(_Root):
         # даже если отметка «не сохранено» по какой-то причине не сработала
         if not self._save_form():
             return
-        start = _recall_dir("last_export_dir") or str(_app_dir())
-        dest = filedialog.askdirectory(
-            title="Куда выгрузить products.js и картинки?",
-            initialdir=start,
-        )
-        if not dest:
+        ExportDialog(self)
+
+    def _run_export(self, dest: Path, square: int | None) -> None:
+        """Собственно экспорт (из окна экспорта): папка + квадрат."""
+        if self.ws is None:
             return
-        _remember_dir("last_export_dir", dest)
+        _remember_dir("last_export_dir", str(dest))
+        self.configure(cursor="watch")
+        self.update_idletasks()
         try:
-            report = self.ws.export(Path(dest))
+            report = self.ws.export(dest, square=square)
         except Exception as exc:
             messagebox.showerror("Ошибка экспорта", str(exc))
             return
+        finally:
+            self.configure(cursor="")
 
         lines = [
             f"Готово: {report['js_path']}",
@@ -889,6 +901,9 @@ class EditorApp(_Root):
             f"Товаров в каталоге: {report['total']}",
             f"Скопировано фото: {len(report['copied'])}",
         ]
+        if report.get("square"):
+            lines.append(
+                f"Пережато в квадрат: {report['square']}×{report['square']}")
         if report["missing"]:
             lines += [
                 "",
@@ -905,7 +920,10 @@ class EditorApp(_Root):
             "  • assets/img/products → папка ассетов сайта.",
         ]
         messagebox.showinfo("Экспорт завершён", "\n".join(lines))
-        self._set_status(f"Экспорт: {report['js_path']}")
+        sq = report.get("square")
+        self._set_status(
+            f"Экспорт: {report['js_path']}"
+            + (f" (квадрат {sq}×{sq})" if sq else ""))
 
     # -- проверка грамматики ---------------------------------------------
 
@@ -1092,6 +1110,8 @@ class AddProductDialog(tk.Toplevel):
                                  anchor="center")
         self.preview.grid(row=1, column=0, rowspan=6, sticky="n",
                           padx=(0, 14))
+        self.thumb_info = ttk.Label(body, text="", foreground="#555")
+        self.thumb_info.grid(row=7, column=0, sticky="w", padx=(0, 14))
         self._show_thumb(src)
 
         fields = ttk.Frame(body)
@@ -1188,13 +1208,17 @@ class AddProductDialog(tk.Toplevel):
     def _show_thumb(self, path: Path) -> None:
         try:
             with Image.open(path) as im:
+                w, h = im.size
                 if im.mode not in ("RGB", "RGBA"):
                     im = im.convert("RGBA")
                 im.thumbnail((240, 180))
                 self._ref = ImageTk.PhotoImage(im)
             self.preview.configure(image=self._ref, text="")
+            self.thumb_info.configure(
+                text=f"{w}×{h} · {format_file_size(path.stat().st_size)}")
         except Exception:
             self.preview.configure(text="нет\nпревью")
+            self.thumb_info.configure(text="")
 
     def _slug_from_name(self) -> None:
         slug = translit_slug(self.f_name.get())
@@ -2107,6 +2131,109 @@ class BatchReplaceDialog(tk.Toplevel):
                  + (f", ошибок — {failed}" if failed else ""))
         self.destroy()
         self.app._batch_done(replaced, stats)
+
+
+# ===========================================================================
+# Окно экспорта
+# ===========================================================================
+
+class ExportDialog(tk.Toplevel):
+    """Папка назначения + пережим в квадрат (по выбору, при каждом экспорте)."""
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.title("Экспорт")
+        self.transient(app)
+        self.grab_set()
+        self.resizable(False, False)
+
+        cfg = _load_app_cfg()
+        saved_side = int(cfg.get("export_square") or 768)
+        self.dest = tk.StringVar(
+            value=cfg.get("last_export_dir") or str(_app_dir()))
+        self.square_on = tk.BooleanVar(value=saved_side > 0)
+        self.square_side = tk.StringVar(value=str(saved_side or 768))
+
+        body = ttk.Frame(self, padding=14)
+        body.pack(fill="both", expand=True)
+
+        ttk.Label(body, text="Папка назначения:").grid(
+            row=0, column=0, sticky="w")
+        folder = ttk.Frame(body)
+        folder.grid(row=1, column=0, columnspan=3, sticky="ew",
+                    pady=(2, 10))
+        folder.columnconfigure(0, weight=1)
+        ttk.Entry(folder, textvariable=self.dest).grid(
+            row=0, column=0, sticky="ew")
+        ttk.Button(folder, text="Обзор…", command=self._pick).grid(
+            row=0, column=1, padx=(6, 0))
+
+        ttk.Checkbutton(
+            body,
+            text="Пережимать в квадрат при экспорте (без обрезки,",
+            variable=self.square_on, command=self._toggle,
+        ).grid(row=2, column=0, columnspan=3, sticky="w")
+        ttk.Label(
+            body, text="прозрачные поля по краям)", foreground="#777",
+        ).grid(row=3, column=0, columnspan=3, sticky="w")
+
+        side_row = ttk.Frame(body)
+        side_row.grid(row=4, column=0, columnspan=3, sticky="w",
+                      pady=(8, 0))
+        ttk.Label(side_row, text="Сторона, px:").pack(side="left")
+        self.f_side = ttk.Spinbox(
+            side_row, from_=64, to=4096, increment=8, width=7,
+            textvariable=self.square_side)
+        self.f_side.pack(side="left", padx=(6, 0))
+
+        btns = ttk.Frame(body)
+        btns.grid(row=5, column=0, columnspan=3, sticky="e", pady=(16, 0))
+        ttk.Button(btns, text="Экспорт", command=self._run).pack(side="right")
+        ttk.Button(btns, text="Отмена", command=self.destroy).pack(
+            side="right", padx=(0, 8))
+
+        self._toggle()
+        self.bind("<Escape>", lambda _e: self.destroy())
+
+    def _toggle(self) -> None:
+        self.f_side.configure(
+            state="normal" if self.square_on.get() else "disabled")
+
+    def _pick(self) -> None:
+        start = self.dest.get() or str(_app_dir())
+        chosen = filedialog.askdirectory(
+            title="Куда выгрузить products.js и картинки?",
+            initialdir=start, parent=self)
+        if chosen:
+            self.dest.set(chosen)
+
+    def _run(self) -> None:
+        dest = (self.dest.get() or "").strip()
+        if not dest:
+            messagebox.showerror("Ошибка", "Укажите папку назначения.",
+                                 parent=self)
+            return
+        path = Path(dest).expanduser()
+        if not path.is_absolute():
+            path = _app_dir() / path
+        square = None
+        if self.square_on.get():
+            try:
+                square = int(str(self.square_side.get()).strip())
+                if not (64 <= square <= 4096):
+                    raise ValueError
+            except ValueError:
+                messagebox.showerror(
+                    "Ошибка", "Сторона квадрата: 64–4096 px.",
+                    parent=self)
+                return
+        cfg = _load_app_cfg()
+        cfg["last_export_dir"] = str(path)
+        cfg["export_square"] = square or 0
+        _save_app_cfg(cfg)
+        self.destroy()
+        self.app._run_export(path, square)
 
 
 # ===========================================================================
