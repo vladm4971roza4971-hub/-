@@ -78,6 +78,27 @@ def _save_app_cfg(cfg: dict) -> None:
         pass
 
 
+def _app_dir() -> Path:
+    """Папка рядом с программой: у exe — его каталог, у скрипта — его каталог."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).parent
+    return Path(__file__).resolve().parent
+
+
+def _remember_dir(key: str, path: str | Path) -> None:
+    cfg = _load_app_cfg()
+    cfg[key] = str(path)
+    _save_app_cfg(cfg)
+
+
+def _recall_dir(key: str) -> str | None:
+    """Запомненная папка, если она ещё существует."""
+    path = _load_app_cfg().get(key)
+    if path and Path(path).exists():
+        return path
+    return None
+
+
 def _reveal(path: Path) -> None:
     try:
         if sys.platform == "win32":
@@ -310,6 +331,12 @@ class EditorApp(_Root):
         self.btn_delete.pack(side="left", padx=(6, 0))
         self.dirty_label = ttk.Label(action_row, text="", foreground="#b00")
         self.dirty_label.pack(side="left", padx=(12, 0))
+        self.overwrite_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            action_row,
+            text="Перезаписывать при совпадении имени файла",
+            variable=self.overwrite_var,
+        ).pack(side="right")
 
         # Статус-строка
         self.status = ttk.Label(self, text="Готово", relief="sunken",
@@ -572,23 +599,31 @@ class EditorApp(_Root):
             return False
         cat_id = self._cat_ids[cat_index]
 
+        replaced = self.ws.slug_taken(slug, exclude=self.current_key)
+        overwrite = bool(self.overwrite_var.get()) and replaced
+
         try:
             self.ws.update_product(
                 *self.current_key,
                 name=name, description=description,
                 badge=badge or None,
                 new_slug=slug, new_cat_id=cat_id,
+                overwrite=overwrite,
             )
         except ValueError as exc:
             messagebox.showerror("Ошибка сохранения", str(exc))
             return False
 
         self.dirty = False
+        self.overwrite_var.set(False)
         self.dirty_label.configure(text="")
         new_iid = f"p:{cat_id}:{slug}"
         self._reload_tree(select=new_iid)
         self.current_key = (cat_id, slug)
-        self._set_status(f"Сохранено: {name}")
+        if replaced and overwrite:
+            self._set_status(f"Перезаписан существующий товар: {name}")
+        else:
+            self._set_status(f"Сохранено: {name}")
         return True
 
     def _confirm_discard_or_save(self) -> bool:
@@ -616,9 +651,15 @@ class EditorApp(_Root):
             return
         if not self._confirm_discard_or_save():
             return
+        kwargs = {}
+        start = _recall_dir("last_open_dir")
+        if start:
+            kwargs["initialdir"] = start
         paths = filedialog.askopenfilenames(
-            title="Выберите фото товара", filetypes=IMAGE_FILETYPES,
+            title="Выберите фото товара", filetypes=IMAGE_FILETYPES, **kwargs,
         )
+        if paths:
+            _remember_dir("last_open_dir", str(Path(paths[0]).parent))
         for raw in paths:
             if not self._add_one_photo(Path(raw)):
                 break
@@ -631,6 +672,12 @@ class EditorApp(_Root):
             return False
         self._last_cat_id = dialog.category_id
         self._reload_tree(select=f"p:{dialog.category_id}:{dialog.slug}")
+        # статус через таймер: событие выбора в дереве успеет отработать первым
+        if dialog.overwritten:
+            msg = f"Перезаписан существующий товар: {dialog.product_name}"
+        else:
+            msg = f"Добавлен товар: {dialog.product_name}"
+        self.after(80, lambda: self._set_status(msg))
         return True
 
     def _on_drop(self, event) -> None:
@@ -660,11 +707,16 @@ class EditorApp(_Root):
         cat_id, slug = self.current_key
         if not self._save_form():
             return
+        kwargs = {}
+        start = _recall_dir("last_open_dir")
+        if start:
+            kwargs["initialdir"] = start
         paths = filedialog.askopenfilenames(
-            title="Выберите новое фото", filetypes=IMAGE_FILETYPES,
+            title="Выберите новое фото", filetypes=IMAGE_FILETYPES, **kwargs,
         )
         if not paths:
             return
+        _remember_dir("last_open_dir", str(Path(paths[0]).parent))
         try:
             self.ws.convert_image(paths[0], slug)
         except Exception as exc:
@@ -706,12 +758,14 @@ class EditorApp(_Root):
             return
         if not self._confirm_discard_or_save():
             return
+        start = _recall_dir("last_export_dir") or str(_app_dir())
         dest = filedialog.askdirectory(
             title="Куда выгрузить products.js и картинки?",
-            initialdir=str(self.ws.export_dir),
+            initialdir=start,
         )
         if not dest:
             return
+        _remember_dir("last_export_dir", dest)
         try:
             report = self.ws.export(Path(dest))
         except Exception as exc:
@@ -796,6 +850,8 @@ class AddProductDialog(tk.Toplevel):
         self.transient(app)
         self.grab_set()
         self.resizable(False, False)
+        self.overwritten = False
+        self.product_name = ""
 
         body = ttk.Frame(self, padding=14)
         body.pack(fill="both", expand=True)
@@ -862,11 +918,18 @@ class AddProductDialog(tk.Toplevel):
         if suggested:
             self.f_slug.insert(0, suggested)
 
+        self.overwrite = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            fields,
+            text="Перезаписывать существующий товар и фото, если имя файла занято",
+            variable=self.overwrite,
+        ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(6, 0))
+
         self.error = ttk.Label(fields, text="", foreground="#b00")
-        self.error.grid(row=5, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        self.error.grid(row=6, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
         btns = ttk.Frame(fields)
-        btns.grid(row=6, column=0, columnspan=2, sticky="e", pady=(10, 0))
+        btns.grid(row=7, column=0, columnspan=2, sticky="e", pady=(10, 0))
         ttk.Button(btns, text="Отмена",
                    command=self._cancel).pack(side="right")
         ttk.Button(btns, text="Добавить",
@@ -931,11 +994,9 @@ class AddProductDialog(tk.Toplevel):
                 text="Имя файла: строчные латинские буквы, цифры, дефисы."
             )
             return
-        if app.ws.slug_taken(slug):
-            self.error.configure(
-                text=f"Товар «{slug}.webp» уже есть в каталоге."
-            )
-            return
+
+        exists = app.ws.slug_taken(slug)
+        overwrite = self.overwrite.get()
 
         self.error.configure(text="")
         self.configure(cursor="watch")
@@ -946,6 +1007,7 @@ class AddProductDialog(tk.Toplevel):
                 name=name, description=description,
                 slug=slug, badge=badge or None,
                 src_image=self.src,
+                overwrite=overwrite,
             )
         except ValueError as exc:
             self.configure(cursor="")
@@ -959,6 +1021,8 @@ class AddProductDialog(tk.Toplevel):
 
         self.category_id = self._cat_ids[cat_index]
         self.slug = slug
+        self.overwritten = exists and overwrite
+        self.product_name = name
         self.success = True
         self.destroy()
 

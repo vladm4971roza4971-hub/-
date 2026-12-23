@@ -288,7 +288,6 @@ class Workspace:
     def open(self) -> "Workspace":
         self.root.mkdir(parents=True, exist_ok=True)
         self.products_dir.mkdir(exist_ok=True)
-        self.export_dir.mkdir(exist_ok=True)
 
         if self.catalog_path.exists():
             data = json.loads(self.catalog_path.read_text(encoding="utf-8"))
@@ -364,6 +363,14 @@ class Workspace:
                     return True
         return False
 
+    def find_product_anywhere(self, slug: str) -> tuple[dict, dict] | None:
+        """Первый товар с таким slug в любом категории."""
+        for cat in self.catalog["categories"]:
+            for prod in cat["products"]:
+                if prod["slug"] == slug:
+                    return cat, prod
+        return None
+
     def image_path(self, slug: str) -> Path:
         return self.products_dir / f"{slug}.webp"
 
@@ -407,39 +414,68 @@ class Workspace:
 
     def add_product(self, category_id: str, *, name: str, description: str,
                     slug: str, badge: str | None,
-                    src_image: str | Path) -> dict:
+                    src_image: str | Path,
+                    overwrite: bool = False) -> dict:
         cat = self.find_category(category_id)
         if cat is None:
             raise ValueError("Категория не найдена.")
         name, description, slug = validate_product(name, description, slug)
-        if self.slug_taken(slug):
+
+        existing = self.find_product_anywhere(slug) if self.slug_taken(slug) else None
+        if existing and not overwrite:
             raise ValueError(
-                f"Товар с именем файла «{slug}.webp» уже есть в каталоге."
+                f"Товар с именем файла «{slug}.webp» уже есть в каталоге. "
+                f"Отметьте «Перезаписывать», чтобы заменить его."
             )
+
         self.convert_image(src_image, slug)
         product = {"name": name, "description": description, "slug": slug}
         if badge:
             product["badge"] = badge.strip()
-        cat["products"].append(product)
+
+        if existing:
+            # перезапись: заменяем данные существующего товара его позиции
+            old_cat, old_prod = existing
+            index = old_cat["products"].index(old_prod)
+            if old_cat["id"] == category_id:
+                old_cat["products"][index] = product
+            else:
+                old_cat["products"].pop(index)
+                cat["products"].append(product)
+        else:
+            cat["products"].append(product)
         self.save_catalog()
         return product
 
     def update_product(self, category_id: str, slug: str, *,
                        name: str, description: str, badge: str | None,
-                       new_slug: str, new_cat_id: str) -> dict:
+                       new_slug: str, new_cat_id: str,
+                       overwrite: bool = False) -> dict:
         found = self.find_product(category_id, slug)
         if found is None:
             raise ValueError("Товар не найден.")
         src_cat, old_product = found
         name, description, new_slug = validate_product(name, description, new_slug)
 
+        # чужой товар, занимающий new_slug (себя исключаем)
+        other = None
         if self.slug_taken(new_slug, exclude=(category_id, slug)):
-            raise ValueError(
-                f"Товар с именем файла «{new_slug}.webp» уже есть в каталоге."
-            )
+            if not overwrite:
+                raise ValueError(
+                    f"Товар с именем файла «{new_slug}.webp» уже есть в каталоге. "
+                    f"Отметьте «Перезаписывать», чтобы заменить его."
+                )
+            other = self.find_product_anywhere(new_slug)
+            if other is not None and other[1] is old_product:
+                other = None
         dst_cat = self.find_category(new_cat_id)
         if dst_cat is None:
             raise ValueError("Категория не найдена.")
+
+        # сначала убираем чужую карточку (индексы смещаются)
+        if other is not None:
+            other_cat, other_prod = other
+            other_cat["products"].remove(other_prod)
 
         index = src_cat["products"].index(old_product)
         updated = {"name": name, "description": description, "slug": new_slug}
@@ -454,6 +490,7 @@ class Workspace:
                 if new_file.exists():
                     new_file.unlink()
                 old_file.replace(new_file)
+            # если своего файла нет, а файл «чужого» остался — он наш новый
 
         if new_cat_id == category_id:
             src_cat["products"][index] = updated
