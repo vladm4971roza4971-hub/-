@@ -593,7 +593,8 @@ class EditorApp(_Root):
         try:
             if path and path.exists():
                 with Image.open(path) as im:
-                    im = im.convert("RGB")
+                    if im.mode not in ("RGB", "RGBA"):
+                        im = im.convert("RGBA")
                     im.thumbnail((260, 200))
                     self._thumb_ref = ImageTk.PhotoImage(im)
                 self.preview.configure(image=self._thumb_ref, text="")
@@ -1108,7 +1109,8 @@ class AddProductDialog(tk.Toplevel):
     def _show_thumb(self, path: Path) -> None:
         try:
             with Image.open(path) as im:
-                im = im.convert("RGB")
+                if im.mode not in ("RGB", "RGBA"):
+                    im = im.convert("RGBA")
                 im.thumbnail((240, 180))
                 self._ref = ImageTk.PhotoImage(im)
             self.preview.configure(image=self._ref, text="")

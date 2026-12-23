@@ -389,17 +389,16 @@ class Workspace:
 
         with Image.open(src) as im:
             im = ImageOps.exif_transpose(im)
-            if im.mode != "RGB":
-                has_alpha = im.mode in ("RGBA", "LA", "PA") or (
-                    im.mode == "P" and "transparency" in im.info
-                )
-                if has_alpha:
-                    rgba = im.convert("RGBA")
-                    base = Image.new("RGB", rgba.size, (255, 255, 255))
-                    base.paste(rgba, mask=rgba.split()[-1])
-                    im = base
-                else:
-                    im = im.convert("RGB")
+            # Прозрачный фон сохраняем ОБЯЗАТЕЛЬНО: тема сайта
+            # переключается, и залитый белым край сразу виден.
+            has_alpha = (
+                im.mode in ("RGBA", "LA", "PA")
+                or (im.mode == "P" and "transparency" in im.info)
+            )
+            if has_alpha:
+                im = im.convert("RGBA")
+            elif im.mode != "RGB":
+                im = im.convert("RGB")
             if im.width > max_width:
                 new_h = max(1, round(im.height * max_width / im.width))
                 im = im.resize((max_width, new_h), Image.LANCZOS)
@@ -407,7 +406,12 @@ class Workspace:
             out.parent.mkdir(parents=True, exist_ok=True)
             if out.exists():
                 out.unlink()
-            im.save(out, "WEBP", quality=quality, method=6)
+            if im.mode == "RGBA":
+                # alpha_quality=100 — край маски без потерь
+                im.save(out, "WEBP", quality=quality,
+                        alpha_quality=100, method=6)
+            else:
+                im.save(out, "WEBP", quality=quality, method=6)
         return out
 
     # -- товары -----------------------------------------------------------
